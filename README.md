@@ -1,24 +1,37 @@
 # Netel
 
-Netel 是面向 Windows 的点对点通讯客户端。它把聊天、传文件、共享、Blog、语音和远程协助放在同一个应用里。聊天、联系人、身份及本机设置保存在本地 Firebird 数据库中。
+English · [简体中文](README.zh-CN.md)
 
-| 程序 | 用途 |
-| --- | --- |
-| **Netel** | Windows 桌面客户端。支持好友和群聊、图片和语音消息、文件传输、共享文件、Blog、屏幕分享、远程协助及 Windows 远程登录。 |
-| **NetelV** | 可选的 VPN 辅助程序。用于好友之间的虚拟网卡连接，也可按需配置访问对端局域网。 |
+Netel is a peer-to-peer desktop app for Windows. Use it to chat, send files, make voice calls, share your screen, and provide remote assistance. Your contacts, chat history, and other application data are stored in a local Firebird database.
 
-## 开始使用
+## What you can do
 
-1. 从可信来源取得 Win64 `Netel.exe`。把它和完整的 `Firebird-x64` 文件夹放在同一个可写目录。
-2. 双击 `Netel.exe`。首次初始化会在程序旁生成 `Netel.txt`、`Netel.fdb` 和本机 Peer GUID。常规使用可先在同一局域网做双机测试。
-3. 跨网络使用时，在你自己管理、具有公网 UDP 可达性的 Windows 电脑上运行一个 Netel 发现节点，并把该节点的 IPv4 和 UDP 端口填到用户端。需要中继时，在节点上同时启用中继服务。
+- Chat one-to-one or in groups, send images and voice messages, and make voice calls.
+- Send files directly, make files available for contacts to download, and publish posts on a peer-to-peer blog.
+- Share a screen, invite a contact to control your desktop, or connect using Windows Remote Desktop (RDP).
+- Use **NetelV**, the optional companion app, to set up a VPN link between peers and, when configured, reach devices on the other peer’s LAN.
 
-[用户手册](docs/Netel%20使用手册.md) · [VPN 使用指南](docs/Netel%20VPN%20使用指南.md) · [从源码构建](docs/构建说明.md)
+## Quick start
 
-## 源码
+1. Put the Win64 `Netel.exe` and the complete Firebird 5 x64 runtime directory, named `Firebird-x64`, in the same writable folder.
+2. Run `Netel.exe`. On first launch, Netel creates `Netel.txt` with your peer ID and `Netel.fdb` for local application data.
+3. Start Netel on a second Windows computer on the same LAN. The two clients can discover each other on the local network. Add each other as contacts to start chatting.
 
-- [Netel 工程](source/Netel.dproj)及[程序入口](source/Netel.dpr)。
-- [NetelV 工程入口](source/Vpn/NetelV.dpr)。
-- [Netel Win64 构建脚本](Build-Netel.ps1)和 [NetelV Win64 构建脚本](Build-NetelV.ps1)。
+To discover peers across networks, run a Netel discovery node on a Windows host you manage with a publicly reachable UDP port. Set `DiscoveryServerIP` and `DiscoveryServerPort` in each client’s `Netel.txt`. Enable UDP relaying on the node if you need a fallback when peers cannot connect directly. See the [user guide (Chinese)](docs/Netel%20使用手册.md) for setup and optional runtime dependencies.
 
-项目原创部分采用 [Apache License 2.0](LICENSE)。第三方源码、控件、运行库和驱动的授权见[第三方版权声明](THIRD-PARTY-NOTICES.md)。
+## Build from source
+
+Use a Windows Delphi/RAD Studio installation with the Win64 compiler, VCL, Indy, and FireDAC support for Firebird. For Netel, place [DaisyUI for Delphi](https://github.com/antonydanby/DaisyUI) and [Markdown4D](https://github.com/GDKsoftware/Markdown4D) under `deps/DaisyUI` and `deps/Markdown4D`. Each directory should contain the dependency’s `Source` folder.
+
+From the repository root, run the following in a PowerShell session with `dcc64` available:
+
+```powershell
+.\Build-Netel.ps1
+.\Build-NetelV.ps1
+```
+
+The scripts produce `build/NetelWin64/Netel.exe` and `build/NetelVWin64/NetelV.exe`, respectively. The project entry points are [Netel.dproj](source/Netel.dproj) and [NetelV.dpr](source/Vpn/NetelV.dpr). See the [build guide (Chinese)](docs/构建说明.md) for custom dependency paths and the [NetelV guide (Chinese)](docs/Netel%20VPN%20使用指南.md) for VPN setup.
+
+## License
+
+The original Netel and NetelV code is available under the [Apache License 2.0](LICENSE). Third-party components are covered by their respective licenses. See the [third-party notices](THIRD-PARTY-NOTICES.md).
