@@ -7,7 +7,7 @@ uses
   Vcl.DBGrids, FireDAC.Comp.Client, P2P.CommWorker, P2P.FirebirdStore,
   FireDAC.Stan.Intf, FireDAC.Stan.Option, FireDAC.Stan.Param,
   FireDAC.Stan.Error, FireDAC.DatS, FireDAC.Phys.Intf, FireDAC.DApt.Intf,
-  FireDAC.Comp.DataSet, Vcl.Grids;
+  FireDAC.Comp.DataSet, Vcl.Grids, System.Actions;
 
 type
   TPeerDatabaseForm = class(TForm)

@@ -81,7 +81,8 @@ type
 implementation
 
 uses
-  System.Math, System.DateUtils, Winapi.Windows, P2P.DirectChatSession, P2P.Desktop.Grants;
+  System.Math, System.DateUtils, Winapi.Windows, P2P.DirectChatSession, P2P.Desktop.Grants,
+  P2P.Settings;
 
 const
   RDP_HOST_PORT = 3389;
@@ -335,7 +336,7 @@ procedure TNetelRdpService.OpenListener(ANow: UInt64);
 var
   APort: Word;
 begin
-  APort := FCore.RdpListenPort;
+  APort := NetelSettings.RdpListenPort;
   FSession.Endpoint := TRdpTcpEndpoint.Create;
   FSession.Endpoint.ListenLocal(APort);
   FCore.LogDesktopDiagnostic(Format('rdp listen configured_tcp_port=%d actual_tcp_port=%d tcp_error=%d',

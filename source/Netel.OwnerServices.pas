@@ -32,8 +32,8 @@ type
     procedure Pump(const ACore: TP2PApplication; AWorker: TCommWorker);
     procedure Stop;
     function ApplyVpn(const ACore: TP2PApplication; AOperation: TVpnOperation;
-      const APeer, AOriginal: string; const AInput: TNetelVpnParameters;
-      out AChanges: TArray<string>): string;
+      const APeer: string; const AOriginal: TSettingsSnapshot; const AInput: TNetelVpnParameters;
+      out AChanges: TArray<string>): TSettingsSnapshot;
     // 以下入口只供通讯线程中的命令与通知读取。
     property Worker: TCommWorker read FWorker;
     property Desktop: TNetelDesktopService read FDesktop;
@@ -66,6 +66,8 @@ end;
 {作用：初始化并推进 Netel 服务。使用位置：通讯所有者循环。
  实现方法：显式借用 Worker 的唤醒事件，按既有顺序推进各服务。写入时间：2026-12-16 23:44。}
 procedure TNetelOwnerServices.Pump(const ACore: TP2PApplication; AWorker: TCommWorker);
+var
+  AVpnSettings, ABridgeSettings: TNetelVpnParameters;
 begin
   FWorker := AWorker;
   if not Assigned(FDesktop) then
@@ -77,9 +79,19 @@ begin
   end;
   FDesktop.Pump;
   FRdp.Pump;
+  AVpnSettings := NetelSettings.NetelVpn;
+  if Assigned(FVpn) then
+  begin
+    ABridgeSettings := FVpn.Parameters;
+    if (ABridgeSettings.PeerId = '') and
+      ((ABridgeSettings.Port <> AVpnSettings.Port) or
+       (ABridgeSettings.LocalIp <> AVpnSettings.LocalIp) or
+       (ABridgeSettings.PeerIp <> AVpnSettings.PeerIp)) then
+      FreeAndNil(FVpn);
+  end;
   if not Assigned(FVpn) then
   begin
-    FVpn := TNetelVpnBridge.Create(ACore, ACore.NetelVpnParameters, FVpnNotice);
+    FVpn := TNetelVpnBridge.Create(ACore, AVpnSettings, FVpnNotice);
     if Assigned(FVpnParameters) then
       FVpnParameters(FVpn.Parameters);
   end;
@@ -109,8 +121,8 @@ end;
 {作用：执行 VPN 操作并持有替换后的桥。使用位置：通讯线程中的 VPN 命令。
  实现方法：将桥字段和已注册通知交给原有 VPN 命令。写入时间：2026-12-16 23:45。}
 function TNetelOwnerServices.ApplyVpn(const ACore: TP2PApplication; AOperation: TVpnOperation;
-  const APeer, AOriginal: string; const AInput: TNetelVpnParameters;
-  out AChanges: TArray<string>): string;
+  const APeer: string; const AOriginal: TSettingsSnapshot; const AInput: TNetelVpnParameters;
+  out AChanges: TArray<string>): TSettingsSnapshot;
 begin
   Result := ApplyVpnOperation(ACore, FVpn, AOperation, APeer, AOriginal, AInput,
     FVpnNotice, AChanges);

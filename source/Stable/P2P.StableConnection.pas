@@ -64,7 +64,7 @@ type
     // 借出发布前注入，Connection 工厂独占实例时清除，握手期间只读。
     FDeliveredChannelsPool: IDeliveredChannelsPool;
     FLocalId: string;
-    FName: string;
+    FLocalPeer: IPeer;
     FBootId: string;
     FLastReceivedAt: Int64;
     FLastHelloSentAt: Int64;
@@ -185,7 +185,7 @@ type
     procedure Initialize(const AEndpoint: TPeerEndpoint;
       const ADeliveredChannelsPool: IDeliveredChannelsPool = nil);
     procedure Configure(const ALocalId, AName, ABootId: string;
-      const APool: ICommDataPool; const AOutput: ICommSender);
+      const APool: ICommDataPool; const AOutput: ICommSender; const ALocalPeer: IPeer = nil);
     procedure BindPeer(const APeer: IPeer);
     procedure SetReceiveOutPin(const APin: ICommReceiver);
     procedure SetPeerResolver(
@@ -226,6 +226,7 @@ type
 implementation
 
 uses
+  P2P.Peer,
   Winapi.Windows, System.Diagnostics, System.Math, P2P.Protocol,
   P2P.StableFrames;
 
@@ -357,7 +358,10 @@ end;
  实现方法：保存身份、名称、启动代次、数据池和下层发送接口。
  写入时间：2026-11-18 16:40。}
 procedure TStableConnection.Configure(const ALocalId, AName, ABootId: string;
-  const APool: ICommDataPool; const AOutput: ICommSender);
+  const APool: ICommDataPool; const AOutput: ICommSender; const ALocalPeer: IPeer);
+var
+  APeer: TPeer;
+  AProfile: TPeerProfile;
 begin
   if (FState = scClosed) or (ALocalId = '') or (ABootId = '') or
     (AName = '') or (APool = nil) or (AOutput = nil) then
@@ -365,7 +369,15 @@ begin
   StringToGUID(ALocalId);
   StringToGUID(ABootId);
   FLocalId := ALocalId;
-  FName := AName;
+  FLocalPeer := ALocalPeer;
+  if not Assigned(FLocalPeer) then
+  begin
+    APeer := TPeer.Create;
+    FLocalPeer := APeer;
+    APeer.Initialize(ALocalId, Default(TPeerEndpoint));
+    AProfile.Name := AName;
+    APeer.UpdateProfile(AProfile, [pfName]);
+  end;
   FBootId := ABootId;
   FPool := APool;
   FSendOutPin := AOutput;
@@ -687,7 +699,7 @@ begin
   AHandshake.InboundId := AState.InboundId;
   AHandshake.RotationReply := AState.RotationReply;
   AData := AState.Pool.Acquire;
-  AData.SharePayload(TEncoding.UTF8.GetBytes(FName));
+  AData.SharePayload(TEncoding.UTF8.GetBytes(FLocalPeer.Profile.Name));
   if AKind in [StableHelloPacket, StableHelloAckPacket] then
   begin
     AVersion := StableVersion;
@@ -1901,7 +1913,7 @@ begin
   FDeliveredChannelsPool := nil;
   FEndpoint := Default(TPeerEndpoint);
   FLocalId := '';
-  FName := '';
+  FLocalPeer := nil;
   FBootId := '';
   FInboundId := 0;
   FStableDataTraceCount := 0;

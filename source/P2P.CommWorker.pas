@@ -5,13 +5,13 @@ interface
 uses
   Winapi.Windows, System.Classes, System.SysUtils, System.SyncObjs, System.Generics.Collections,
   P2P.Application, P2P.Chat.Intf, P2P.Connection.Intf, P2P.FileTransfers.Intf, P2P.Stable.Intf,
-  P2P.Comm.Intf, P2P.FirebirdStore, P2P.Settings, P2P.Board.Data;
+  P2P.Comm.Intf, P2P.FirebirdStore, P2P.Settings, P2P.Board.Data, P2P.Peer.Intf;
 
 type
   TCommView = record
-    LocalId, LocalName: string;
-    LocalAvatar, LocalSlogan, UiState: string;
-    FriendProfiles: TArray<TFriendProfile>;
+    LocalProfile: TPeerProfile;
+    UiState: string;
+    FriendProfiles: TArray<TPeerProfile>;
     ProfileVersion: UInt64;
     ChatBubbleVariants: TChatBubbleVariants;
     DiscoveryServer: TPeerEndpoint;
@@ -112,8 +112,8 @@ const
   WORKER_EXCEPTION_BACKOFF_MS = 25;
   WORKER_EXCEPTION_REPORT_MS = 5000;
 
-{ Purpose: Create the communications owner. Usage: VCL composition root.
-  Method: Allocate bounded command storage and start only when the caller is ready. }
+{作用：创建通讯 Worker。使用位置：窗体启动通讯时。
+ 实现方法：初始化有界命令缓冲区，等待调用方启动。写入时间：2026-12-20 20:23（补注）。}
 constructor TCommWorker.Create(const AConfig: string; AUseNetelUiState: Boolean;
   const AAppVersion: string; const AOwner: ICommOwner);
 begin
@@ -479,14 +479,14 @@ var
   ANotify: Boolean;
   AIndex: Integer;
 begin
-  AView.LocalId := ACore.Chat.LocalId;
-  AView.LocalName := ACore.LocalName;
-  AView.LocalAvatar := ACore.LocalAvatar;
-  AView.LocalSlogan := ACore.LocalSlogan;
+  AView.LocalProfile := ACore.LocalProfile;
   AView.UiState := FInitialUiState;
-  AView.FriendProfiles := ACore.FriendProfiles;
   AView.ProfileVersion := ACore.ProfileVersion;
-  AView.ChatBubbleVariants := ACore.ChatBubbleVariants;
+  if AView.ProfileVersion <> FView.ProfileVersion then
+    AView.FriendProfiles := ACore.FriendProfiles
+  else
+    AView.FriendProfiles := FView.FriendProfiles;
+  AView.ChatBubbleVariants := ACore.Settings.ChatBubbleVariants;
   AView.DiscoveryServer := ACore.DiscoveryServerEndpoint;
   AView.WorkingParameters := ACore.WorkingParameters;
   AView.Version := ACore.Chat.Version;
@@ -630,8 +630,8 @@ begin
     RaiseLastOSError;
 end;
 
-{ Purpose: Own the entire protocol stack. Usage: Background execution.
-  Method: Run commands and network work, publishing snapshots at display cadence. }
+{作用：推进通讯应用及业务。使用位置：通讯线程入口。
+ 实现方法：处理命令和网络任务，按界面刷新频率发布快照。写入时间：2026-12-20 20:23（补注）。}
 procedure TCommWorker.Execute;
 var
   ACore: TP2PApplication;

@@ -25,13 +25,10 @@ type
     Decision: Integer;
   end;
 
-  TFriendProfile = record
-    PeerId, Name, Slogan, Encoded: string;
-  end;
-
   IFriendProfileService = interface(IInvokable)
     ['{5A720CE7-9C9D-40E2-919A-2FA133F71CDC}']
     function FriendProfileGet: string;
+    function FriendProfileChanged: Boolean;
   end;
 
   TIncomingChatHandler = procedure(const AChatId: string) of object;

@@ -3,7 +3,7 @@
 interface
 
 uses
-  System.SysUtils, System.Generics.Collections, P2P.Comm.Intf, P2P.HolePunch;
+  System.SysUtils, System.Generics.Collections, P2P.Comm.Intf, P2P.HolePunch, P2P.Peer.Intf;
 
 type
   TPunchRequest = record
@@ -71,7 +71,7 @@ type
     function FindDirectInvite(const APeerId: TGUID; const AActual: TPeerEndpoint;
       out AServer, ASource, ACandidate: TPeerEndpoint; out AGeneration: UInt64): Boolean;
   public
-    constructor Create(const ALocalId: TGUID; const ALocalName: string;
+    constructor Create(const ALocalId: TGUID; const ALocalPeer: IPeer;
       const AReadPath: TDiscoveryPathReader; const AOnVerified: TDiscoveryPathVerified;
       const AOnExpired: TDiscoveryPathExpired);
     destructor Destroy; override;
@@ -165,7 +165,7 @@ end;
 
 {作用：创建独立寻址和探测模块。使用位置：通讯栈组装。
  实现方法：保存值接口与打洞回调。写入时间：2026-12-13 00:20。}
-constructor TPeerDiscovery.Create(const ALocalId: TGUID; const ALocalName: string;
+constructor TPeerDiscovery.Create(const ALocalId: TGUID; const ALocalPeer: IPeer;
   const AReadPath: TDiscoveryPathReader; const AOnVerified: TDiscoveryPathVerified;
   const AOnExpired: TDiscoveryPathExpired);
 begin
@@ -176,7 +176,7 @@ begin
   FChecks := TDictionary<TGUID, TPunchRequest>.Create;
   FObservations := TDictionary<TGUID, TArray<TObservation>>.Create;
   FHints := TDictionary<TGUID, TCandidateHint>.Create;
-  FPunch := THolePunch.Create(ALocalId, ALocalName);
+  FPunch := THolePunch.Create(ALocalId, ALocalPeer);
   FPunch.OnCompleted := PunchCompleted;
   FPunch.OnDirectInvite := FindDirectInvite;
 end;

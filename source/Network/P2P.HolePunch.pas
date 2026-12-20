@@ -3,7 +3,8 @@
 interface
 
 uses
-  System.SysUtils, System.Generics.Collections, P2P.Comm.Intf, P2P.HolePunch.Protocol;
+  System.SysUtils, System.Generics.Collections, P2P.Comm.Intf, P2P.HolePunch.Protocol,
+  P2P.Peer.Intf;
 
 type
   THolePunchResult = (hpIgnored, hpSendReply, hpEndpointVerified);
@@ -37,7 +38,7 @@ type
     end;
   private
     FLocalId: TGUID;
-    FLocalName: string;
+    FLocalPeer: IPeer;
     FOnSend: THolePunchSend;
     FOnTrace: TConnectionLogEvent;
     FOnCompleted: THolePunchCompleted;
@@ -52,7 +53,7 @@ type
     function MakeFrame(const AId, AChallenge: TGUID; AKind: THolePunchKind;
       AVersion: Byte): TBytes;
   public
-    constructor Create(const ALocalId: TGUID; const ALocalName: string);
+    constructor Create(const ALocalId: TGUID; const ALocalPeer: IPeer);
     destructor Destroy; override;
     function BeginTransaction(const AId, APeerId: TGUID; ADeadline: UInt64): Boolean;
     function MakeProbe(const AId: TGUID; ANow: UInt64): TBytes;
@@ -89,11 +90,11 @@ const
 
 {作用：建立本栈的打洞模块。使用位置：通讯所有者组装。
  实现方法：保存本机身份声明及事务容器。写入时间：2026-11-29 01:00。}
-constructor THolePunch.Create(const ALocalId: TGUID; const ALocalName: string);
+constructor THolePunch.Create(const ALocalId: TGUID; const ALocalPeer: IPeer);
 begin
   inherited Create;
   FLocalId := ALocalId;
-  FLocalName := ALocalName;
+  FLocalPeer := ALocalPeer;
   FTransactions := TObjectDictionary<TGUID, TTransaction>.Create([doOwnsValues]);
 end;
 
@@ -150,7 +151,7 @@ begin
   AFrame.TransactionId := AId;
   AFrame.SenderId := FLocalId;
   AFrame.Challenge := AChallenge;
-  AFrame.Name := FLocalName;
+  AFrame.Name := FLocalPeer.Profile.Name;
   Result := EncodeHolePunch(AFrame);
 end;
 

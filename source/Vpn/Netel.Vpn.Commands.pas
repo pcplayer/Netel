@@ -10,8 +10,8 @@ type
 
 procedure SuggestVpnAddresses(var AParams: TNetelVpnParameters; const ALocalId, APeer: string);
 function ApplyVpnOperation(ACore: TP2PApplication; var ABridge: TNetelVpnBridge;
-  AOperation: TVpnOperation; const APeer, AOriginal: string; const AInput: TNetelVpnParameters;
-  ANotice: TNetelVpnNotice; out AChanges: TArray<string>): string;
+  AOperation: TVpnOperation; const APeer: string; const AOriginal: TSettingsSnapshot; const AInput: TNetelVpnParameters;
+  ANotice: TNetelVpnNotice; out AChanges: TArray<string>): TSettingsSnapshot;
 
 implementation
 
@@ -43,12 +43,11 @@ end;
  实现方法：保存地址与授权分离，连接和断开只操作当前会话。
  写入时间：2026-12-11 10:07。}
 function ApplyVpnOperation(ACore: TP2PApplication; var ABridge: TNetelVpnBridge;
-  AOperation: TVpnOperation; const APeer, AOriginal: string; const AInput: TNetelVpnParameters;
-  ANotice: TNetelVpnNotice; out AChanges: TArray<string>): string;
+  AOperation: TVpnOperation; const APeer: string; const AOriginal: TSettingsSnapshot; const AInput: TNetelVpnParameters;
+  ANotice: TNetelVpnNotice; out AChanges: TArray<string>): TSettingsSnapshot;
 var
   AParams: TNetelVpnParameters;
   ACheck: TNetelVStart;
-  AUnused: Integer;
   APort: Word;
   ALocalId: string;
 begin
@@ -70,14 +69,22 @@ begin
   if (AInput.PeerId <> '') or not ACore.IsVerifiedFriend(APeer) then
     raise EInvalidOpException.Create('请确认好友身份，并先断开已有 VPN。');
   AParams := AInput;
+  if (AOperation = voConnect) and not AOriginal.HasBaseline then
+  begin
+    AParams := ACore.Settings.NetelVpn;
+    AParams.PeerId := '';
+  end;
   if not ValidVpnEndpoints(AParams, APort, ACheck) then
     raise EArgumentException.Create('请使用两个不同的私有 IPv4 地址和独立的 NetelV 端口。');
   if (AOperation = voConfigure) or (AParams.Port <> ABridge.Parameters.Port) or
     (AParams.LocalIp <> ABridge.Parameters.LocalIp) or (AParams.PeerIp <> ABridge.Parameters.PeerIp) then
   begin
-    AChanges := ['NetelVPort=' + IntToStr(AParams.Port), 'NetelVpnLocalIp=' + AParams.LocalIp,
-      'NetelVpnPeerIp=' + AParams.PeerIp, 'NetelVpnPeer='];
-    Result := ACore.SaveProgramParameters(AOriginal, AChanges, AUnused);
+    if (AOperation = voConfigure) or AOriginal.HasBaseline then
+    begin
+      AChanges := ['NetelVPort=' + IntToStr(AParams.Port), 'NetelVpnLocalIp=' + AParams.LocalIp,
+        'NetelVpnPeerIp=' + AParams.PeerIp, 'NetelVpnPeer='];
+      Result := ACore.Settings.SaveEdits(AOriginal, AChanges);
+    end;
     FreeAndNil(ABridge);
     ABridge := TNetelVpnBridge.Create(ACore, AParams, ANotice);
     if Assigned(ANotice) then

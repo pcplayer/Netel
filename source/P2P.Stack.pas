@@ -5,7 +5,8 @@ interface
 uses
   System.SysUtils, System.Generics.Collections, P2P.Comm.Intf, P2P.Udp.Intf, P2P.Settings,
   P2P.Connection.Intf, P2P.Stable.Intf, P2P.StableConnection.Intf, P2P.StableDeliveryChannels.Intf,
-  P2P.StableTransport, P2P.UdpTransport, P2P.Relay.Client, P2P.HolePunch, P2P.Discovery;
+  P2P.StableTransport, P2P.UdpTransport, P2P.Relay.Client, P2P.HolePunch, P2P.Discovery,
+  P2P.Peer.Intf, P2P.PeerList;
 
 type
   TCachedWanTimeout = procedure(const APeerId: TGUID; const AEndpoint: TPeerEndpoint) of object;
@@ -50,13 +51,12 @@ type
     TLanPathStrategy = class(TPathStrategy)
     private
       FLocalId: TGUID;
-      FName: string;
       FPort: Word;
       FDiscoveryAt, FDiscoveryToken: UInt64;
       procedure BroadcastCandidates;
       procedure SendDiscovery(AKind: Byte; AToken: UInt64; const ATarget: TPeerEndpoint);
     public
-      constructor Create(AStack: TP2PStack; const ALocalId: TGUID; const AName: string; APort: Word);
+      constructor Create(AStack: TP2PStack; const ALocalId: TGUID; APort: Word);
       procedure Discover; override;
       function Matches(const AStatus: TStableConnectionStatus): Boolean; override;
       procedure Start(const ARequest: TPunchRequest; ANow: UInt64); override;
@@ -96,11 +96,11 @@ type
     FTransport: IUdpTransport;
     FUdpNode: TUdpTransport;
     FNetwork: IConnections;
+    FLocalPeer: IPeer;
     FStableNode: TStableTransport;
     FRelayNode: TRelayClient;
     FRelayLifetime: ICommReceiver;
     FDiscovery: TPeerDiscovery;
-    FHeartbeatMs: array[Boolean] of UInt64;
     FFallback: TDictionary<string, THandshakeAttempt>;
     FVerifiedPunch: TDictionary<string, Boolean>;
     FHandshakeResults: TThreadList<THandshakeAttempt>;
@@ -140,8 +140,8 @@ type
     function GetSessionSendInPin: ICommSender;
     procedure SetSessionReceiveOutPin(const APin: ICommReceiver);
   public
-    constructor Create(const ASettings: TAppSettings; const AId: string;
-      const AClock: TFunc<Int64>);
+    constructor Create(ASettings: TAppSettings; const AId: string;
+      const AClock: TFunc<Int64>; APeers: TPeerList = nil);
     destructor Destroy; override;
     procedure TryDirectThenRelay(const ASource, APeer: P2P.Comm.Intf.TPeerEndpoint;
       const APeerId: TGUID); overload;
@@ -249,11 +249,10 @@ end;
 {作用：初始化 LAN 广播发现。使用位置：通讯栈登记 LAN 策略。
  实现方法：保留现用 UDP 端口配置和本机 Peer 身份。写入时间：2026-12-18 23:38。}
 constructor TP2PStack.TLanPathStrategy.Create(AStack: TP2PStack; const ALocalId: TGUID;
-  const AName: string; APort: Word);
+  APort: Word);
 begin
   inherited Create(AStack, sppLan, pcpLanDirect);
   FLocalId := ALocalId;
-  FName := AName;
   FPort := APort;
 end;
 
@@ -271,7 +270,7 @@ begin
   AHeader.Connection.Kind := AKind;
   AHeader.Connection.Target := AToken;
   AHeader.PeerId := FLocalId;
-  AName := TEncoding.UTF8.GetBytes(FName);
+  AName := TEncoding.UTF8.GetBytes(FStack.FLocalPeer.Profile.Name);
   SetLength(ABytes, SizeOf(AHeader) + Length(AName));
   Move(AHeader, ABytes[0], SizeOf(AHeader));
   if Length(AName) > 0 then
@@ -620,17 +619,23 @@ end;
  使用位置：应用加载配置和身份之后。
  实现方法：创建共享对象池、UDP、连接适配层及现有 Stable，并连接两方向的外侧 Pin。
  写入时间：2026-11-18 01:46（补注）。}
-constructor TP2PStack.Create(const ASettings: TAppSettings; const AId: string;
-  const AClock: TFunc<Int64>);
+constructor TP2PStack.Create(ASettings: TAppSettings; const AId: string;
+  const AClock: TFunc<Int64>; APeers: TPeerList);
 var
   ABootId: TGUID;
   ARelay, ASource, APeer: P2P.Comm.Intf.TPeerEndpoint;
   APunchStrategy: TPunchPathStrategy;
+  AUseSharedSettings: Boolean;
 begin
   inherited Create;
+  AUseSharedSettings := not Assigned(ASettings);
+  if AUseSharedSettings then
+    ASettings := NetelSettings;
+  if not Assigned(APeers) then
+    APeers := TPeerList.Instance;
+  FLocalPeer := APeers.Ensure(AId, Default(TPeerEndpoint), False);
+
   FFallback := TDictionary<string, THandshakeAttempt>.Create;
-  FHeartbeatMs[True] := UInt64(ASettings.WanHeartbeatSeconds) * 1000;
-  FHeartbeatMs[False] := UInt64(ASettings.LanHeartbeatSeconds) * 1000;
   FVerifiedPunch := TDictionary<string, Boolean>.Create;
   FHandshakeResults := TThreadList<THandshakeAttempt>.Create;
   FHandshakeResults.Duplicates := dupAccept;
@@ -638,18 +643,18 @@ begin
   FPathWork := TDictionary<TGUID, UInt64>.Create;
   // 这张表从高到低排列，同时提供调度器所执行的策略实例。
   FPathStrategies := TObjectList<TPathStrategy>.Create;
-  FPathStrategies.Add(TLanPathStrategy.Create(Self, StringToGUID(AId), ASettings.Name, ASettings.Port));
+  FPathStrategies.Add(TLanPathStrategy.Create(Self, StringToGUID(AId), ASettings.Port));
   FPathStrategies.Add(TWanPathStrategy.Create(Self, sppWan, pcpWanDirect));
   APunchStrategy := TPunchPathStrategy.Create(Self, sppPunched, pcpPunchedDirect);
   FPathStrategies.Add(APunchStrategy);
   FPathStrategies.Add(TRelayPathStrategy.Create(Self, sppRelay, pcpRelayed));
-  FDiscovery := TPeerDiscovery.Create(StringToGUID(AId), ASettings.Name,
+  FDiscovery := TPeerDiscovery.Create(StringToGUID(AId), FLocalPeer,
     ReadDiscoveryPath, ApplyVerifiedRoute, RestoreDiscoveryRelay);
   FDiscovery.OnInitialResult := APunchStrategy.InitialResult;
   FDiscovery.HolePunch.OnRelayOfferAllowed := MayAcceptPunch;
   FPool := TCommDataPool.Create;
   FDeliveredChannelsPool := TDeliveredChannelsPool.Create;
-  FStableNode := TStableTransport.Create(FPool, AClock, FDeliveredChannelsPool);
+  FStableNode := TStableTransport.Create(FPool, AClock, FDeliveredChannelsPool, APeers);
   FStableNode.OnHandshakeReject := LogHandshakeReject;
   FNetwork := FStableNode;
   FStableNode.OnConnectionEnded := ConnectionEnded;
@@ -682,7 +687,7 @@ begin
   FStableNode.SendOutPin := FRelayNode;
   CreateGUID(ABootId);
   FStableNode.ConfigureHeartbeats(ASettings.WanHeartbeatSeconds, ASettings.LanHeartbeatSeconds,
-    ASettings.DiscoveryServerIP, ASettings.DiscoveryServerPort);
+    ASettings.DiscoveryServerIP, ASettings.DiscoveryServerPort, AUseSharedSettings);
   FStableNode.ConfigureConnectionHandshake(AId, ASettings.Name,
     GUIDToString(ABootId));
 end;
@@ -1341,7 +1346,7 @@ begin
   Result.Kind := dpkConnecting;
   Result.Generation := AConnection.InboundId;
   Result.CheckDelay := Min(UInt64(PUNCH_DIRECT_CHECK_MS),
-    FHeartbeatMs[FStableNode.IsWanHeartbeat(ARequest.Candidate)]);
+    UInt64(FStableNode.HeartbeatInterval(ARequest.Candidate)));
   if AConnection.StableReady and SameText(AConnection.PeerId, GUIDToString(ARequest.PeerId)) then
   begin
     Result.Kind := dpkReady;

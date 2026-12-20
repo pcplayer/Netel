@@ -17,16 +17,24 @@ type
   TBaseConfig = class
   private
     procedure WriteLines(const AFileName: string; ALines: TStrings);
+    procedure CompleteProperties(const AFileName: string; ALines: TStrings;
+      const AContext: TRttiContext; AChanged: Boolean);
     function FormatProperty(AProperty: TRttiProperty): string;
     function PropertyComment(AProperty: TRttiProperty): string;
     function SeparateRecords(ALines: TStrings): Boolean;
     class function IsConfigProperty(AProperty: TRttiProperty): Boolean;
-  public
     class function ConfigProperties(const AContext: TRttiContext): TArray<TRttiProperty>;
     function ConfigValue(AProperty: TRttiProperty): string;
+  protected
+    function SaveEditedFile(const AFileName, AOriginalText: string;
+      const AChanges: TArray<string>; AValidated: TBaseConfig): string;
+    procedure AssignEditedProperties(ASource: TBaseConfig; const AChanges: TArray<string>);
+  public
+    function ParameterValues: TArray<string>; virtual;
     procedure Validate; virtual;
-    procedure LoadFromFile(const AFileName: string; AWriteDefaults: Boolean = True);
-    procedure SaveToFile(const AFileName: string);
+    procedure LoadFromFile(const AFileName: string; AWriteDefaults: Boolean = True); virtual;
+    procedure CompleteFile(const AFileName: string); virtual;
+    procedure SaveToFile(const AFileName: string); virtual;
   end;
   {$M-}
 
@@ -74,6 +82,113 @@ begin
       Result := Result + [AProperty];
 end;
 
+{作用：导出参数值。使用位置：编辑快照和界面填表。
+ 实现方法：按序列化顺序生成发布属性的键值行。写入时间：2026-12-20 21:57。}
+function TBaseConfig.ParameterValues: TArray<string>;
+var
+  AContext: TRttiContext;
+  AProperties: TArray<TRttiProperty>;
+  AIndex: Integer;
+begin
+  AContext := TRttiContext.Create;
+  try
+    AProperties := ConfigProperties(AContext);
+    SetLength(Result, Length(AProperties));
+    for AIndex := 0 to High(AProperties) do
+      Result[AIndex] := FormatProperty(AProperties[AIndex]);
+  finally
+    AContext.Free;
+  end;
+end;
+
+{作用：更新配置文件并取得校验后的候选值。使用位置：提交一批编辑时。
+ 实现方法：保留原文中的未知键和注释，验证临时文件后原子替换。
+ 写入时间：2026-12-20 21:57。}
+function TBaseConfig.SaveEditedFile(const AFileName, AOriginalText: string;
+  const AChanges: TArray<string>; AValidated: TBaseConfig): string;
+var
+  ALines: TStringList;
+  APositions: TDictionary<string, Integer>;
+  AIndex, ASeparator, ALineIndex: Integer;
+  ALine, AKey, AValue, AChange, ATemporary: string;
+  AId: TGUID;
+begin
+  ATemporary := '';
+  APositions := nil;
+  ALines := TStringList.Create;
+  try
+    APositions := TDictionary<string, Integer>.Create;
+    ALines.Text := AOriginalText;
+    for AIndex := 0 to ALines.Count - 1 do
+    begin
+      ALine := TrimLeft(ALines[AIndex]);
+      if (ALine = '') or CharInSet(ALine[1], ['#', ';']) then
+        Continue;
+      ASeparator := Pos('=', ALine);
+      if ASeparator > 1 then
+        APositions.AddOrSetValue(UpperCase(Trim(Copy(ALine, 1, ASeparator - 1))), AIndex);
+    end;
+    for AChange in AChanges do
+    begin
+      ASeparator := Pos('=', AChange);
+      if ASeparator <= 1 then
+        raise EConvertError.Create('程序参数须使用 Key=Value');
+      AKey := Trim(Copy(AChange, 1, ASeparator - 1));
+      AValue := Copy(AChange, ASeparator + 1, MaxInt);
+      if (Pos(#13, AValue) <> 0) or (Pos(#10, AValue) <> 0) then
+        raise EConvertError.CreateFmt('%s 的值不能跨行', [AKey]);
+      if APositions.TryGetValue(UpperCase(AKey), ALineIndex) then
+      begin
+        ALine := ALines[ALineIndex];
+        ALines[ALineIndex] := Copy(ALine, 1, Pos('=', ALine)) + AValue;
+      end
+      else
+        APositions.Add(UpperCase(AKey), ALines.Add(AKey + '=' + AValue));
+    end;
+    CreateGUID(AId);
+    ATemporary := AFileName + '.' + GUIDToString(AId) + '.tmp';
+    ALines.SaveToFile(ATemporary, TEncoding.UTF8);
+    AValidated.LoadFromFile(ATemporary, False);
+    Result := ALines.Text;
+    if TFile.ReadAllText(AFileName, TEncoding.UTF8) <> AOriginalText then
+      raise EInvalidOpException.Create('配置已在外部修改，请从「程序参数」重新加载后再保存');
+    if not MoveFileEx(PChar(ATemporary), PChar(AFileName),
+      MOVEFILE_REPLACE_EXISTING or MOVEFILE_WRITE_THROUGH) then
+      RaiseLastOSError;
+    ATemporary := '';
+  finally
+    if ATemporary <> '' then
+      Winapi.Windows.DeleteFile(PChar(ATemporary));
+    APositions.Free;
+    ALines.Free;
+  end;
+end;
+
+{作用：应用经过校验的属性值。使用位置：保存成功后的配置发布。
+ 实现方法：只按提交的键从同类型候选对象复制发布属性。
+ 写入时间：2026-12-20 21:57。}
+procedure TBaseConfig.AssignEditedProperties(ASource: TBaseConfig; const AChanges: TArray<string>);
+var
+  AContext: TRttiContext;
+  AKeys: TDictionary<string, Byte>;
+  AChange: string;
+  AProperty: TRttiProperty;
+begin
+  AContext := TRttiContext.Create;
+  AKeys := nil;
+  try
+    AKeys := TDictionary<string, Byte>.Create;
+    for AChange in AChanges do
+      AKeys.AddOrSetValue(UpperCase(Trim(Copy(AChange, 1, Pos('=', AChange) - 1))), 0);
+    for AProperty in ConfigProperties(AContext) do
+      if AKeys.ContainsKey(UpperCase(AProperty.Name)) then
+        AProperty.SetValue(Self, AProperty.GetValue(ASource));
+  finally
+    AKeys.Free;
+    AContext.Free;
+  end;
+end;
+
 {作用：读取平铺的配置文件。
  使用位置：配置子类初始化之后。
  实现方法：按属性名映射 UTF-8 键值并检查类型，按需将默认值补写到文件。
@@ -86,16 +201,13 @@ var
   ALine, AKey, AText: string;
   ASeparator, AIndex: Integer;
   AInteger: Integer;
-  ABoolean, AChanged: Boolean;
-  AKeys: TDictionary<string, Integer>;
-  AComment: string;
+  ABoolean, AExists: Boolean;
 begin
   ALines := TStringList.Create;
   AContext := TRttiContext.Create;
-  AKeys := TDictionary<string, Integer>.Create;
   try
-    AChanged := not TFile.Exists(AFileName);
-    if not AChanged then
+    AExists := TFile.Exists(AFileName);
+    if AExists then
       ALines.LoadFromFile(AFileName, TEncoding.UTF8);
     for AIndex := 0 to ALines.Count - 1 do
     begin
@@ -110,7 +222,6 @@ begin
       AProperty := AContext.GetType(ClassType).GetProperty(AKey);
       if not IsConfigProperty(AProperty) then
         Continue;
-      AKeys.AddOrSetValue(AProperty.Name, AIndex);
       case AProperty.PropertyType.TypeKind of
         tkUString:
           begin
@@ -136,8 +247,41 @@ begin
         [AFileName, AIndex + 1, AKey]);
     end;
     Validate;
-    if not AWriteDefaults then
-      Exit;
+    if AWriteDefaults then
+      CompleteProperties(AFileName, ALines, AContext, not AExists);
+  finally
+    AContext.Free;
+    ALines.Free;
+  end;
+end;
+
+{作用：补齐现有配置文本。使用位置：启动完成默认值及迁移值后。
+ 实现方法：使用当前属性补写缺项和说明，保留已有键值与注释。
+ 写入时间：2026-12-20 18:13。}
+procedure TBaseConfig.CompleteProperties(const AFileName: string; ALines: TStrings;
+  const AContext: TRttiContext; AChanged: Boolean);
+var
+  AKeys: TDictionary<string, Integer>;
+  AProperty: TRttiProperty;
+  ALine, AKey, AComment: string;
+  AIndex, ASeparator: Integer;
+begin
+  AKeys := TDictionary<string, Integer>.Create;
+  try
+    for AIndex := 0 to ALines.Count - 1 do
+    begin
+      ALine := TrimLeft(ALines[AIndex]);
+      if (ALine = '') or CharInSet(ALine[1], [';', '#']) then
+        Continue;
+      ASeparator := Pos('=', ALine);
+      if ASeparator > 1 then
+      begin
+        AKey := Trim(Copy(ALine, 1, ASeparator - 1));
+        AProperty := AContext.GetType(ClassType).GetProperty(AKey);
+        if IsConfigProperty(AProperty) then
+          AKeys.AddOrSetValue(AProperty.Name, AIndex);
+      end;
+    end;
     for AProperty in ConfigProperties(AContext) do
     begin
       AComment := PropertyComment(AProperty);
@@ -157,6 +301,26 @@ begin
       WriteLines(AFileName, ALines);
   finally
     AKeys.Free;
+  end;
+end;
+
+{作用：为已加载的配置补齐文件。使用位置：应用启动。
+ 实现方法：读取文本以便合并，只用现有对象补全缺项，不重复反序列化。
+ 写入时间：2026-12-20 18:13。}
+procedure TBaseConfig.CompleteFile(const AFileName: string);
+var
+  ALines: TStringList;
+  AContext: TRttiContext;
+  AExists: Boolean;
+begin
+  ALines := TStringList.Create;
+  AContext := TRttiContext.Create;
+  try
+    AExists := TFile.Exists(AFileName);
+    if AExists then
+      ALines.LoadFromFile(AFileName, TEncoding.UTF8);
+    CompleteProperties(AFileName, ALines, AContext, not AExists);
+  finally
     AContext.Free;
     ALines.Free;
   end;

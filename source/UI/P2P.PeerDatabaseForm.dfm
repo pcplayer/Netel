@@ -51,22 +51,22 @@ object PeerDatabaseForm: TPeerDatabaseForm
       Caption = #23601#32490
     end
     object PeerIdEdit: TEdit
-      TextHint = #30041#31354#26597#35810#21015#34920
       Left = 14
       Top = 34
       Width = 287
       Height = 23
       MaxLength = 38
       TabOrder = 0
+      TextHint = #30041#31354#26597#35810#21015#34920
     end
     object IPEdit: TEdit
-      TextHint = #30041#31354#20351#29992#37197#32622
       Left = 314
       Top = 34
       Width = 138
       Height = 23
       MaxLength = 15
       TabOrder = 1
+      TextHint = #30041#31354#20351#29992#37197#32622
     end
     object PortEdit: TEdit
       Left = 466
@@ -78,19 +78,19 @@ object PeerDatabaseForm: TPeerDatabaseForm
       Text = '49152'
     end
     object QueryButton: TButton
-      Action = QueryAction
       Left = 552
       Top = 33
       Width = 118
       Height = 26
+      Action = QueryAction
       TabOrder = 3
     end
     object RefreshButton: TButton
-      Action = RefreshAction
       Left = 681
       Top = 33
       Width = 118
       Height = 26
+      Action = RefreshAction
       TabOrder = 4
     end
   end
@@ -101,12 +101,18 @@ object PeerDatabaseForm: TPeerDatabaseForm
     Height = 408
     Align = alClient
     DataSource = PeerSource
+    Font.Charset = DEFAULT_CHARSET
+    Font.Color = clWindowText
+    Font.Height = -12
+    Font.Name = 'Segoe UI'
+    Font.Style = []
     Options = [dgTitles, dgIndicator, dgColumnResize, dgColLines, dgRowLines, dgTabs, dgRowSelect, dgAlwaysShowSelection, dgTitleClick, dgTitleHotTrack]
+    ParentFont = False
     ReadOnly = True
     TabOrder = 1
     TitleFont.Charset = DEFAULT_CHARSET
     TitleFont.Color = clWindowText
-    TitleFont.Height = -12
+    TitleFont.Height = 24
     TitleFont.Name = 'Segoe UI'
     TitleFont.Style = []
     Columns = <

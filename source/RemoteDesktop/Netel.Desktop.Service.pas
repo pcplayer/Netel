@@ -1870,7 +1870,7 @@ begin
         AStream.Worker := TDesktopMediaWorker.Create(dmEncode, 0, True);
       AStream.Worker.Start;
     end;
-    ASettings := FCore.DesktopH264Parameters;
+    ASettings := FCore.Settings.DesktopH264;
     AMode := dhmCbr;
     if ASettings.RateMode = DESKTOP_H264_RATE_QVBR then
       AMode := dhmQvbr;
@@ -2173,7 +2173,7 @@ begin
   AParameters := Default(TDesktopEncoderParameters);
   if AStream.Codec = dcH264 then
   begin
-    ASettings := FCore.DesktopH264Parameters;
+    ASettings := FCore.Settings.DesktopH264;
     AParameters.Bitrate := Cardinal(ASettings.BitrateKbps) * 1000;
     AParameters.Mode := dhmCbr;
     if ASettings.RateMode = DESKTOP_H264_RATE_QVBR then

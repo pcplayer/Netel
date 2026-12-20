@@ -9,7 +9,7 @@ uses
   Vcl.Menus, P2P.PeerDatabaseForm, P2P.Application, P2P.ConversationSidebar,
   P2P.ChatFrame, P2P.Comm.Intf, P2P.FriendRequestsFrame, Daisy.VCL.Dock, P2P.Settings,
   P2P.ErrorForm, Vcl.ActnList, P2P.SharedFilesForm, P2P.BoardFrame, P2P.BoardForm,
-  P2P.Board.Data, P2P.BlogForm, P2P.IdentityForm;
+  P2P.Board.Data, P2P.BlogForm, P2P.IdentityForm, P2P.Peer.Intf;
 
 type
   TP2PMainForm = class(TForm, ICommReceiver)
@@ -63,7 +63,8 @@ type
     FPeerDatabaseForm: TPeerDatabaseForm;
     FCheckStartup: Boolean;
     FNavigationPage: Integer;
-    FLocalId, FLocalName, FSelectedPeer: string;
+    FLocalProfile: TPeerProfile;
+    FSelectedPeer: string;
     FSecurityPeer: string;
     FSecurityForcePlain: Boolean;
     FChatBubbleVariants: TChatBubbleVariants;
@@ -157,7 +158,7 @@ function TP2PMainForm.PeerSecurityCaption(const AId: string): string;
 var
   AIndex: Integer;
 begin
-  if AId = FLocalId then
+  if AId = FLocalProfile.PeerId then
     Exit('');
   for AIndex := 0 to High(FPeerLinks) do
     if FContacts[AIndex].Id = AId then
@@ -225,7 +226,7 @@ begin
   if not ShowBoardAction.Enabled or not FChatFrames.TryGetValue(FSelected, AFrame) then
     Exit;
   AForm := BoardFor(FSelected);
-  AForm.BoardFrame.LocalPeerId := FLocalId;
+  AForm.BoardFrame.LocalPeerId := FLocalProfile.PeerId;
   AForm.BoardFrame.DraftPeer := AFrame.DraftPeer;
   if AFrame.DraftPeer <> '' then
     AForm.Caption := '画板 · ' + DescribePeer(AFrame.DraftPeer);
@@ -420,7 +421,7 @@ end;
  实现方法：复用主窗口持有的身份窗口及通讯所有者。写入时间：2026-12-02 01:00。}
 procedure TP2PMainForm.ShowIdentity(ASender: TObject);
 begin
-  if not Assigned(FWorker) or (FLocalId = '') then
+  if not Assigned(FWorker) or (FLocalProfile.PeerId = '') then
     Exit;
   if not Assigned(FIdentityForm) then
     FIdentityForm := TIdentityForm.Create(Self);
@@ -434,7 +435,7 @@ var
   AId: string;
   AContact: TContact;
 begin
-  if not Assigned(FWorker) or (FLocalId = '') then
+  if not Assigned(FWorker) or (FLocalProfile.PeerId = '') then
     Exit;
   AId := FSelectedPeer;
   if not InputQuery('添加好友', '请输入对方的 Peer GUID', AId) then
@@ -447,7 +448,7 @@ begin
     MessageDlg('请输入有效的 Peer GUID。', mtInformation, [mbOK], 0);
     Exit;
   end;
-  if SameText(AId, FLocalId) then
+  if SameText(AId, FLocalProfile.PeerId) then
   begin
     MessageDlg('不能添加自己。', mtInformation, [mbOK], 0);
     Exit;
@@ -552,7 +553,7 @@ function TP2PMainForm.DescribePeer(const AId: string): string;
 var
   AContact: TContact;
 begin
-  if AId = FLocalId then
+  if AId = FLocalProfile.PeerId then
     Exit('我');
   if Assigned(FUiState) then
   begin
@@ -658,7 +659,7 @@ begin
   begin
     AChat := Default(TChatInfo);
     AChat.Id := FSelected;
-    AChat.Members := [FLocalId, AFrame.DraftPeer];
+    AChat.Members := [FLocalProfile.PeerId, AFrame.DraftPeer];
     AChat.Title := DescribePeer(AFrame.DraftPeer);
     for AKnown in FChats do
       if AKnown.Id = FSelected then
@@ -668,7 +669,7 @@ begin
         Break;
       end;
     ShowBoardAction.Enabled := not AChat.Closed;
-    AOwner := not AChat.Closed and AChat.IsGroup and (AChat.Owner = FLocalId);
+    AOwner := not AChat.Closed and AChat.IsGroup and (AChat.Owner = FLocalProfile.PeerId);
     AUpdate := TChatPinData.Create;
     AData := AUpdate;
     AUpdate.Kind := cpHeader;
@@ -683,7 +684,7 @@ begin
       AUpdate.Text := AUpdate.Text + Format('  · %d 位成员', [Length(AChat.Members)]);
       if not AChat.Closed then
         AUpdate.GroupMembers := GroupMemberRows(AChat.Members, FContacts,
-          FLocalId, FLocalName, DescribePeer);
+          FLocalProfile.PeerId, FLocalProfile.Name, DescribePeer);
       for AMember in AChat.Members do
         AUpdate.Hint := AUpdate.Hint + DescribePeer(AMember) +
           PeerSecurityCaption(AMember) + sLineBreak;
@@ -782,7 +783,7 @@ var
   AMember: string;
 begin
   for AMember in AChat.Members do
-    if AMember <> FLocalId then
+    if AMember <> FLocalProfile.PeerId then
       Exit(AMember);
   Result := '';
 end;
@@ -814,7 +815,7 @@ begin
     begin
       if AChat.IsGroup then
       begin
-        if AChat.Owner <> FLocalId then
+        if AChat.Owner <> FLocalProfile.PeerId then
           Exit;
         AName := AChat.Title;
         if InputQuery('编辑群名', '群名', AName) then
@@ -854,7 +855,7 @@ var
   ALastChat: string;
   AChat: TChatInfo;
 begin
-  if not FRestoreSelection or (FLocalId = '') then
+  if not FRestoreSelection or (FLocalProfile.PeerId = '') then
     Exit;
   FRestoreSelection := False;
   ALastChat := FUiState.ReadString('Window', 'SelectedChat', '');
@@ -1061,7 +1062,7 @@ begin
     FStatus.Caption := '请选择联系人';
     Exit;
   end;
-  AId := TDirectChatSession.SharedId(FLocalId, APeer);
+  AId := TDirectChatSession.SharedId(FLocalProfile.PeerId, APeer);
   ShowMessages(nil);
   for AChat in FChats do
     if AChat.Id = AId then
@@ -1305,11 +1306,10 @@ begin
     Application.Terminate;
     Exit;
   end;
-  FLocalId := AView.LocalId;
-  FLocalName := AView.LocalName;
+  FLocalProfile := AView.LocalProfile;
   FChatBubbleVariants := AView.ChatBubbleVariants;
-  if (AView.LocalName <> '') and (Caption <> 'Delphi P2P - ' + AView.LocalName) then
-    Caption := 'Delphi P2P - ' + AView.LocalName;
+  if (AView.LocalProfile.Name <> '') and (Caption <> 'Delphi P2P - ' + AView.LocalProfile.Name) then
+    Caption := 'Delphi P2P - ' + AView.LocalProfile.Name;
   if FRestoreSelection or (FVersion <> AView.Version) then
   begin
     FVersion := AView.Version;

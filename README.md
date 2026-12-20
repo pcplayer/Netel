@@ -17,7 +17,7 @@ Netel is a peer-to-peer desktop app for Windows. Use it to chat, send files, mak
 2. Run `Netel.exe`. On first launch, Netel creates `Netel.txt` with your peer ID and `Netel.fdb` for local application data.
 3. Start Netel on a second Windows computer on the same LAN. The two clients can discover each other on the local network. Add each other as contacts to start chatting.
 
-To discover peers across networks, run a Netel discovery node on a Windows host you manage with a publicly reachable UDP port. Set `DiscoveryServerIP` and `DiscoveryServerPort` in each client’s `Netel.txt`. Enable UDP relaying on the node if you need a fallback when peers cannot connect directly. See the [user guide (Chinese)](docs/Netel%20使用手册.md) for setup and optional runtime dependencies.
+To discover peers across networks, run a Netel discovery node on a Windows host you manage with a publicly reachable UDP port. Set `DiscoveryServerIP` and `DiscoveryServerPort` in each client’s `Netel.txt`. Enable UDP relaying on the node if you need a fallback when peers cannot connect directly. See the [user guide](docs/Netel-User-Guide.en.md) for setup and optional runtime dependencies.
 
 ## Build from source
 
@@ -30,8 +30,8 @@ From the repository root, run the following in a PowerShell session with `dcc64`
 .\Build-NetelV.ps1
 ```
 
-The scripts produce `build/NetelWin64/Netel.exe` and `build/NetelVWin64/NetelV.exe`, respectively. The project entry points are [Netel.dproj](source/Netel.dproj) and [NetelV.dpr](source/Vpn/NetelV.dpr). See the [build guide (Chinese)](docs/构建说明.md) for custom dependency paths and the [NetelV guide (Chinese)](docs/Netel%20VPN%20使用指南.md) for VPN setup.
+The scripts produce `build/NetelWin64/Netel.exe` and `build/NetelVWin64/NetelV.exe`, respectively. The project entry points are [Netel.dproj](source/Netel.dproj) and [NetelV.dpr](source/Vpn/NetelV.dpr). See the [build guide](docs/BUILD.en.md) for custom dependency paths and the [NetelV guide](docs/Netel-VPN-Guide.en.md) for VPN setup.
 
 ## License
 
-The original Netel and NetelV code is available under the [Apache License 2.0](LICENSE). Third-party components are covered by their respective licenses. See the [third-party notices](THIRD-PARTY-NOTICES.md).
+The original Netel and NetelV code is available under the [Apache License 2.0](LICENSE). Third-party components are covered by their respective licenses. See the [third-party notices](THIRD-PARTY-NOTICES.en.md).

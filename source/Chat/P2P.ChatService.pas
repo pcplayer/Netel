@@ -4,7 +4,8 @@ interface
 
 uses
   System.SysUtils, System.Generics.Collections, P2P.Chat.Intf, P2P.Storage.Intf,
-  P2P.Connection.Intf, P2P.Session.Intf, P2P.Comm.Intf, P2P.Board.Data;
+  P2P.Connection.Intf, P2P.Session.Intf, P2P.Comm.Intf, P2P.Board.Data,
+  P2P.Peer.Intf, P2P.PeerList;
 
 type
   TSessionFriendConfirmed = procedure(const APeerId: string) of object;
@@ -34,11 +35,9 @@ type
     FLastSync: UInt64;
     FContacts: TDictionary<string, TContact>;
     FFriends: TDictionary<string, TFriendRequest>;
-    FProfilePeers: TDictionary<string, Byte>;
-    FFriendProfiles: TDictionary<string, TFriendProfile>;
-    FProfileSnapshot: TArray<TFriendProfile>;
+    FPeers: TPeerList;
+    FProfilePeers: TDictionary<string, IPeer>;
     FProfileVersion: UInt64;
-    FLocalProfileText: string;
     FOnFriendConfirmed: TSessionFriendConfirmed;
     FOnPeerOffline: TSessionFriendConfirmed;
     FChats: TDictionary<string, TChatInfo>;
@@ -72,17 +71,16 @@ type
     function OwnedGroup(const AChatId: string): TChatInfo;
   public
     constructor Create(const AId: string; const AStore: IChatStore;
-      const ASessions: ISessionManager);
+      const ASessions: ISessionManager; APeers: TPeerList);
     destructor Destroy; override;
     procedure Pump;
     procedure AllowProfilePeer(const APeerId: string);
-    procedure SetLocalProfile(const AName, ASlogan, AEncoded: string; ASave: Boolean);
+    function ProfilePeerIds: TArray<string>;
     function IsProfilePeer(const APeerId: string): Boolean;
-    function ReadLocalProfileFor(const APeerId: string): string;
     function ReceiveProfile(const APeerId, AText: string): Boolean;
     property OnFriendConfirmed: TSessionFriendConfirmed write FOnFriendConfirmed;
     property OnPeerOffline: TSessionFriendConfirmed write FOnPeerOffline;
-    function FriendProfiles: TArray<TFriendProfile>;
+    function FriendProfiles: TArray<TPeerProfile>;
     property ProfileVersion: UInt64 read FProfileVersion;
     procedure SetIncomingBoardHandler(AHandler: TIncomingBoardHandler);
     procedure SendBoard(const AChatId, ADraftPeer: string;
@@ -123,12 +121,11 @@ type
     procedure Receive(const AData: ICommData);
   end;
 
-function DecodeFriendProfile(const AId, AText: string; out AProfile: TFriendProfile): Boolean;
-
 implementation
 
 uses
-  System.JSON, System.NetEncoding, Winapi.Windows, P2P.Json, P2P.Protocol, P2P.DirectChatSession, P2P.GroupChatSession;
+  System.JSON, System.NetEncoding, Winapi.Windows, P2P.Json, P2P.Protocol,
+  P2P.DirectChatSession, P2P.GroupChatSession, P2P.Peer;
 
 const
   GroupSyncInterval = 1500;
@@ -205,7 +202,7 @@ end;
 { Purpose: Open chat state. Usage: Application composition.
   Method: Restore contacts and sessions from the configured store. }
 constructor TChatService.Create(const AId: string; const AStore: IChatStore;
-  const ASessions: ISessionManager);
+  const ASessions: ISessionManager; APeers: TPeerList);
 begin
   inherited Create;
   FId := AId;
@@ -215,8 +212,8 @@ begin
   FChats := TDictionary<string, TChatInfo>.Create;
   FLastMessages := TDictionary<string, TChatMessage>.Create;
   FFriends := TDictionary<string, TFriendRequest>.Create;
-  FProfilePeers := TDictionary<string, Byte>.Create;
-  FFriendProfiles := TDictionary<string, TFriendProfile>.Create;
+  FPeers := APeers;
+  FProfilePeers := TDictionary<string, IPeer>.Create;
   FBoardQueue := TQueue<TPendingBoard>.Create;
   FChatWrites := TQueue<TPendingChatWrite>.Create;
   Restore;
@@ -229,7 +226,6 @@ destructor TChatService.Destroy;
 begin
   FBoardQueue.Free;
   FChatWrites.Free;
-  FFriendProfiles.Free;
   FProfilePeers.Free;
   FFriends.Free;
   FLastMessages.Free;
@@ -1215,10 +1211,16 @@ var
   AItems: TJSONArray;
   ARequest: TFriendRequest;
   ARequests: TArray<TFriendRequest>;
+  APeer: IPeer;
 begin
   AId := UpperCase(APeerId);
-  if not IsProfilePeer(AId) then
-    Exit;
+  TMonitor.Enter(FProfilePeers);
+  try
+    if not FProfilePeers.TryGetValue(AId, APeer) then
+      Exit;
+  finally
+    TMonitor.Exit(FProfilePeers);
+  end;
   ARequests := FFriends.Values.ToArray;
   AItems := TJSONArray.Create;
   try
@@ -1238,8 +1240,7 @@ begin
   finally
     TMonitor.Exit(FProfilePeers);
   end;
-  FFriendProfiles.Remove(AId);
-  FProfileSnapshot := nil;
+  APeer.UpdateProfile(Default(TPeerProfile), [pfName, pfSlogan, pfAvatar]);
   Inc(FProfileVersion);
   Inc(FVersion);
 end;
@@ -1282,113 +1283,42 @@ begin
       SendFriendState(ARequest, ARequest.Decision);
 end;
 
-{作用：解码并校验好友资料。使用位置：启动和零号会话收包。
- 实现方法：限制字段长度和 JPEG 尺寸，归属已校验的来源 GUID。写入时间：2026-12-04 22:15。}
-function DecodeFriendProfile(const AId, AText: string; out AProfile: TFriendProfile): Boolean;
-var
-  AJson: TJSONValue;
-  AImage: TBytes;
-begin
-  Result := False;
-  AProfile := Default(TFriendProfile);
-  if (AText = '') or (TEncoding.UTF8.GetByteCount(AText) >= FRIEND_PROFILE_MAX_BYTES) then
-    Exit;
-  AJson := TJSONObject.ParseJSONValue(AText);
-  try
-    if not (AJson is TJSONObject) or
-      not AJson.TryGetValue<string>('name', AProfile.Name) or
-      not AJson.TryGetValue<string>('slogan', AProfile.Slogan) or
-      not AJson.TryGetValue<string>('avatar', AProfile.Encoded) then
-      Exit;
-    if (Trim(AProfile.Name) = '') or
-      (TEncoding.UTF8.GetByteCount(AProfile.Name) > FRIEND_PROFILE_NAME_MAX_BYTES) or
-      (TEncoding.UTF8.GetByteCount(AProfile.Slogan) > FRIEND_PROFILE_SLOGAN_MAX_BYTES) or
-      AProfile.Name.Contains(#13) or AProfile.Name.Contains(#10) or
-      AProfile.Slogan.Contains(#13) or AProfile.Slogan.Contains(#10) or
-      (Length(AProfile.Encoded) > 65536) then
-      Exit;
-    if AProfile.Encoded <> '' then
-    begin
-      try
-        AImage := TNetEncoding.Base64.DecodeStringToBytes(AProfile.Encoded);
-      except
-        on EConvertError do
-          Exit;
-      end;
-      if (Length(AImage) > FRIEND_AVATAR_MAX_BYTES) or
-        not IsChatJpeg(AImage, FRIEND_AVATAR_PIXELS) then
-        Exit;
-    end;
-    AProfile.PeerId := AId;
-    Result := True;
-  finally
-    AJson.Free;
-  end;
-end;
-
 {作用：登记已确认好友。使用位置：加载好友表或通过申请。
- 实现方法：恢复完整资料块，兼容仅有旧头像缓存的数据库。写入时间：2026-12-04 22:15。}
+ 实现方法：把原数据库缓存加载至连接使用的 Peer。写入时间：2026-12-20。}
 procedure TChatService.AllowProfilePeer(const APeerId: string);
 var
   AId: string;
-  AProfile: TFriendProfile;
+  APeer: IPeer;
+  AProfile: TPeerProfile;
 begin
   AId := UpperCase(APeerId);
   if not ValidId(AId) or SameText(AId, FId) or IsProfilePeer(AId) then
     Exit;
-  if not DecodeFriendProfile(AId, FStore.ReadState('P:' + AId), AProfile) then
+  APeer := FPeers.Ensure(AId, Default(TPeerEndpoint), False);
+  if not DecodePeerProfile(AId, FStore.ReadState('P:' + AId), AProfile) then
   begin
-    AProfile := Default(TFriendProfile);
-    AProfile.PeerId := AId;
+    AProfile := Default(TPeerProfile);
     AProfile.Encoded := FStore.ReadState('R:' + AId);
   end;
+  if APeer.UpdateProfile(AProfile, [pfName, pfSlogan, pfAvatar]) then
+    Inc(FProfileVersion);
   TMonitor.Enter(FProfilePeers);
   try
-    FProfilePeers.Add(AId, 0);
+    FProfilePeers.Add(AId, APeer);
   finally
     TMonitor.Exit(FProfilePeers);
   end;
-  if (AProfile.Name <> '') or (AProfile.Encoded <> '') then
-  begin
-    FFriendProfiles.Add(AId, AProfile);
-    FProfileSnapshot := nil;
-    Inc(FProfileVersion);
-  end;
 end;
 
-{作用：发布本机资料。使用位置：启动和保存。
- 实现方法：校验并按需写库，提交成功后以短锁替换 RPC 快照。写入时间：2026-12-04。}
-procedure TChatService.SetLocalProfile(const AName, ASlogan, AEncoded: string; ASave: Boolean);
-var
-  AProfile: TFriendProfile;
-  AJson: TJSONObject;
-  AText: string;
+{作用：取得已确认好友列表。使用位置：本机 Peer 筛选通知目标。
+ 实现方法：在关系索引的短锁内复制 GUID。写入时间：2026-12-20。}
+function TChatService.ProfilePeerIds: TArray<string>;
 begin
-  AJson := TJSONObject.Create;
+  TMonitor.Enter(FProfilePeers);
   try
-    AJson.AddPair('name', AName);
-    AJson.AddPair('slogan', TJSONString.Create(ASlogan));
-    AJson.AddPair('avatar', TJSONString.Create(AEncoded));
-    AText := AJson.ToJSON;
-    if not DecodeFriendProfile(FId, AText, AProfile) then
-    begin
-      if ASave then
-        raise EArgumentException.Create('资料格式无效，请检查名字、签名或头像');
-      AJson.RemovePair('avatar').Free;
-      AJson.AddPair('avatar', TJSONString.Create(''));
-      AText := AJson.ToJSON;
-    end;
-    if ASave then
-      FStore.WriteState('L:' + FId, AText);
-    // 通讯所有者写入，RPC 工作池只在同一短锁内取字符串引用。
-    TMonitor.Enter(FProfilePeers);
-    try
-      FLocalProfileText := AText;
-    finally
-      TMonitor.Exit(FProfilePeers);
-    end;
+    Result := FProfilePeers.Keys.ToArray;
   finally
-    AJson.Free;
+    TMonitor.Exit(FProfilePeers);
   end;
 end;
 
@@ -1404,58 +1334,51 @@ begin
   end;
 end;
 
-{作用：应答好友的资料拉取。使用位置：RPC 服务工厂。
- 实现方法：在同一短锁内检查好友关系并读取已提交的快照。写入时间：2026-12-04。}
-function TChatService.ReadLocalProfileFor(const APeerId: string): string;
-begin
-  Result := '';
-  TMonitor.Enter(FProfilePeers);
-  try
-    if FProfilePeers.ContainsKey(UpperCase(APeerId)) then
-      Result := FLocalProfileText;
-  finally
-    TMonitor.Exit(FProfilePeers);
-  end;
-end;
-
-{作用：持久保存好友资料。使用位置：通讯所有者消费 RPC 响应。
- 实现方法：核对好友关系及内容，把三项资料作为同一个块提交。写入时间：2026-12-04 22:15。}
+{作用：提交对端资料。使用位置：通讯所有者取回有效的好友资料响应。
+ 实现方法：按好友关系取同一 Peer，持久化成功后更新快照版本。写入时间：2026-12-20。}
 function TChatService.ReceiveProfile(const APeerId, AText: string): Boolean;
 var
   AId: string;
-  AProfile, APrevious: TFriendProfile;
+  AProfile: TPeerProfile;
+  APeer: IPeer;
 begin
   AId := UpperCase(APeerId);
-  Result := IsProfilePeer(AId) and DecodeFriendProfile(AId, AText, AProfile);
+  TMonitor.Enter(FProfilePeers);
+  try
+    FProfilePeers.TryGetValue(AId, APeer);
+  finally
+    TMonitor.Exit(FProfilePeers);
+  end;
+  Result := Assigned(APeer) and DecodePeerProfile(AId, AText, AProfile);
   if not Result then
     Exit;
-  if FFriendProfiles.TryGetValue(AId, APrevious) and (AProfile.Name = APrevious.Name) and
-    (AProfile.Slogan = APrevious.Slogan) and (AProfile.Encoded = APrevious.Encoded) then
-    Exit;
-  FStore.WriteState('P:' + AId, AText);
-  FFriendProfiles.AddOrSetValue(AId, AProfile);
-  FProfileSnapshot := nil;
-  Inc(FProfileVersion);
+  if APeer.UpdateProfile(AProfile, [pfName, pfSlogan, pfAvatar],
+    procedure(ACommitted: TPeerProfile)
+    begin
+      FStore.WriteState('P:' + ACommitted.PeerId, AText);
+    end) then
+    Inc(FProfileVersion);
 end;
 
-{作用：读取好友头像快照。使用位置：Worker 发布。
- 实现方法：头像变化时重建数组，发布后仅供读取。写入时间：2026-12-04 22:00。}
-function TChatService.FriendProfiles: TArray<TFriendProfile>;
+{作用：发布好友资料的只读视图。使用位置：通讯 Worker。
+ 实现方法：从好友索引持有的 Peer 读取快照，由 Worker 按版本发布。写入时间：2026-12-20。}
+function TChatService.FriendProfiles: TArray<TPeerProfile>;
 var
-  AEntry: TPair<string, TFriendProfile>;
-  AIndex: Integer;
+  APeer: IPeer;
+  AProfile: TPeerProfile;
+  ACount: Integer;
 begin
-  if not Assigned(FProfileSnapshot) then
+  ACount := 0;
+  SetLength(Result, FProfilePeers.Count);
+  for APeer in FProfilePeers.Values do
   begin
-    SetLength(FProfileSnapshot, FFriendProfiles.Count);
-    AIndex := 0;
-    for AEntry in FFriendProfiles do
-    begin
-      FProfileSnapshot[AIndex] := AEntry.Value;
-      Inc(AIndex);
-    end;
+    AProfile := APeer.Profile;
+    if (AProfile.Name = '') and (AProfile.Encoded = '') then
+      Continue;
+    Result[ACount] := AProfile;
+    Inc(ACount);
   end;
-  Result := FProfileSnapshot;
+  SetLength(Result, ACount);
 end;
 
 {作用：发送好友状态或确认。使用位置：轮询及处理远端决定。

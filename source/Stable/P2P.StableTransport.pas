@@ -7,7 +7,7 @@ uses
   P2P.Comm.Intf, P2P.InterfaceFactory, P2P.Peer.Intf,
   P2P.Connection.Intf, P2P.StableConnection.Intf,
   P2P.StableConnection, P2P.Stable.Intf, P2P.StableDeliveryChannels.Intf,
-  P2P.HolePunch.Protocol;
+  P2P.HolePunch.Protocol, P2P.PeerList;
 
 type
   TStablePeerPath = (sppNone, sppRelay, sppPunched, sppWan, sppLan);
@@ -73,11 +73,13 @@ type
     FEvents: IConnectionReceiver;
     FLastHelloAt: UInt64;
     FHeartbeatMs: array[Boolean] of Int64;
+    FUseSharedHeartbeat: Boolean; // 调度启动前确定，供独立通讯栈保留自己的周期。
     FDiscoveryIP: string;
     FDiscoveryPort: Integer;
     FDiscoveryCandidates: TArray<TPeerEndpoint>;
     FLocalId: string;
-    FLocalName: string;
+    FLocalPeer: IPeer;
+    FPeerList: TPeerList;
     FBootId: string;
     FSendOutPin: ICommSender;
     FReceiveOutPin: ICommReceiver;
@@ -147,7 +149,7 @@ type
 {$ENDIF}
   public
     constructor Create(const APool: ICommDataPool; const AClock: TFunc<Int64>;
-      const ADeliveredChannelsPool: IDeliveredChannelsPool = nil);
+      const ADeliveredChannelsPool: IDeliveredChannelsPool = nil; APeers: TPeerList = nil);
     destructor Destroy; override;
     function GetPeer(const APeerId: string): IPeer;
     function CanSendPacket(const APeerId: string; APayloadSize: Integer): Boolean;
@@ -157,6 +159,7 @@ type
     function ReadReadyPeerPath(const APeerId: string; const AEndpoint: TPeerEndpoint;
       out ADirectConfirmed, AHasConnection: Boolean): Boolean;
     function IsWanHeartbeat(const AEndpoint: TPeerEndpoint): Boolean;
+    function HeartbeatInterval(const AEndpoint: TPeerEndpoint): Int64;
     function CanQueueChannel(const AId: string; AChannelId: UInt64;
       ACount, APending: Integer; const AChatId: string = ''): Boolean;
     procedure Pump;
@@ -171,7 +174,7 @@ type
     procedure QueuePendingBusiness(const AData: ICommData);
     function PendingBusinessCount: Integer;
     procedure ConfigureHeartbeats(AWanSeconds, ALanSeconds: Integer;
-      const ADiscoveryIP: string; ADiscoveryPort: Word);
+      const ADiscoveryIP: string; ADiscoveryPort: Word; AUseSharedSettings: Boolean = False);
     procedure ConfigureConnectionHandshake(const ALocalId, AName,
       ABootId: string);
     procedure AcceptNetworkData(const AData: ICommData;
@@ -212,8 +215,8 @@ type
 implementation
 
 uses
-  Winapi.Windows, System.Math, System.Diagnostics, P2P.Protocol, P2P.PeerList,
-  P2P.StableFrames, P2P.StableDeliveryChannels;
+  Winapi.Windows, System.Math, System.Diagnostics, P2P.Protocol,
+  P2P.StableFrames, P2P.StableDeliveryChannels, P2P.Settings;
 
 const
   NETWORK_RECEIVE_BATCH_LIMIT = 64;
@@ -241,9 +244,13 @@ const
  实现方法：创建端点列表、接口工厂、业务缓冲和事件队列。
  写入时间：2026-11-19 00:40。}
 constructor TStableTransport.Create(const APool: ICommDataPool;
-  const AClock: TFunc<Int64>; const ADeliveredChannelsPool: IDeliveredChannelsPool);
+  const AClock: TFunc<Int64>; const ADeliveredChannelsPool: IDeliveredChannelsPool;
+  APeers: TPeerList);
 begin
   inherited Create;
+  FPeerList := APeers;
+  if not Assigned(FPeerList) then
+    FPeerList := TPeerList.Instance;
   FPool := APool;
   FDeliveredChannelsPool := ADeliveredChannelsPool;
   if not Assigned(FDeliveredChannelsPool) then
@@ -790,7 +797,7 @@ begin
     begin
       if AConnection.State = scReady then
       begin
-        AHeartbeatInterval := FHeartbeatMs[IsWanHeartbeat(AConnection.Endpoint)];
+        AHeartbeatInterval := HeartbeatInterval(AConnection.Endpoint);
         AIdleTimeout := HEARTBEAT_MISSES * AHeartbeatInterval;
         if AIdleTimeout = 0 then
         begin
@@ -942,7 +949,8 @@ begin
   AConnection := FConnectionFactory.GetInstance as IStableConnection;
   AConnection.Initialize(AEndpoint, FDeliveredChannelsPool);
   if FLocalId <> '' then
-    AConnection.Configure(FLocalId, FLocalName, FBootId, FPool, FSendOutPin);
+    AConnection.Configure(FLocalId, FLocalPeer.Profile.Name, FBootId, FPool,
+      FSendOutPin, FLocalPeer);
   AConnection.SetReceiveOutPin(FReceiveOutPin);
   {作用：把子 Connection 的 Peer 身份请求交给父 Stable。
    使用位置：Stable 初始化一条端点连接时。
@@ -1225,7 +1233,7 @@ end;
  写入时间：2026-11-18 21:43。}
 function TStableTransport.GetPeer(const APeerId: string): IPeer;
 begin
-  Result := TPeerList.Instance.Find(APeerId);
+  Result := FPeerList.Find(APeerId);
 end;
 
 {作用：为子 Connection 解析握手声明的 Peer 身份。
@@ -1235,7 +1243,7 @@ end;
 function TStableTransport.ResolvePeer(const AId: string;
   const AEndpoint: TPeerEndpoint): IPeer;
 begin
-  Result := TPeerList.Instance.Ensure(AId, Default(TPeerEndpoint), False);
+  Result := FPeerList.Ensure(AId, Default(TPeerEndpoint), False);
 end;
 
 {作用：查询 Peer 是否已经完成 Connection 握手。
@@ -1293,11 +1301,12 @@ begin
     (APayloadSize <= CONNECTION_DATAGRAM_BUDGET_BYTES - SizeOf(TConnectionHeader));
 end;
 
-{作用：设置 LAN 与 WAN 心跳周期。使用位置：应用组装通讯栈时。
- 实现方法：在调度启动前保存间隔及显式发现服务器地址。写入时间：2026-11-28 20:00。}
+{作用：接入 LAN 与 WAN 心跳参数。使用位置：应用组装通讯栈时。
+ 实现方法：登记发现地址，独立实例保留传入的周期。写入时间：2026-11-28 20:00。}
 procedure TStableTransport.ConfigureHeartbeats(AWanSeconds, ALanSeconds: Integer;
-  const ADiscoveryIP: string; ADiscoveryPort: Word);
+  const ADiscoveryIP: string; ADiscoveryPort: Word; AUseSharedSettings: Boolean);
 begin
+  FUseSharedHeartbeat := AUseSharedSettings;
   FHeartbeatMs[True] := Int64(AWanSeconds) * 1000;
   FHeartbeatMs[False] := Int64(ALanSeconds) * 1000;
   FDiscoveryIP := ADiscoveryIP;
@@ -1321,6 +1330,22 @@ end;
 procedure TStableTransport.SetDiscoveryPort(APort: Word);
 begin
   TInterlocked.Exchange(FDiscoveryPort, APort);
+end;
+
+{作用：读取远端端点当前适用的心跳周期。使用位置：连接维护及打洞检测。
+ 实现方法：Netel 直接读共享配置，独立通讯栈使用各自的启动值。
+ 写入时间：2026-12-20 20:43。}
+function TStableTransport.HeartbeatInterval(const AEndpoint: TPeerEndpoint): Int64;
+var
+  AWan: Boolean;
+begin
+  AWan := IsWanHeartbeat(AEndpoint);
+  if not FUseSharedHeartbeat then
+    Exit(FHeartbeatMs[AWan]);
+  if AWan then
+    Result := Int64(NetelSettings.WanHeartbeatSeconds) * 1000
+  else
+    Result := Int64(NetelSettings.LanHeartbeatSeconds) * 1000;
 end;
 
 {作用：按远端地址选择心跳周期。使用位置：维护就绪连接时。
@@ -1353,18 +1378,21 @@ procedure TStableTransport.ConfigureConnectionHandshake(
 var
   AConnections: TList<IStableConnection>;
   AConnection: IStableConnection;
+  AProfile: TPeerProfile;
 begin
   if (AName = '') or (FSendOutPin = nil) then
     raise EArgumentException.Create('Invalid Stable connection output configuration');
   StringToGUID(ALocalId);
   StringToGUID(ABootId);
   FLocalId := ALocalId;
-  FLocalName := AName;
+  FLocalPeer := FPeerList.Ensure(ALocalId, Default(TPeerEndpoint), False);
+  AProfile.Name := AName;
+  FLocalPeer.UpdateProfile(AProfile, [pfName]);
   FBootId := ABootId;
   AConnections := CollectSendConnections;
   try
     for AConnection in AConnections do
-      AConnection.Configure(FLocalId, FLocalName, FBootId, FPool, FSendOutPin);
+      AConnection.Configure(FLocalId, AName, FBootId, FPool, FSendOutPin, FLocalPeer);
   finally
     AConnections.Free;
   end;
@@ -1702,7 +1730,7 @@ begin
       end;
       APeer := AData.Peer;
       if not Assigned(APeer) then
-        APeer := TPeerList.Instance.Find(AData.Context.PeerId);
+        APeer := FPeerList.Find(AData.Context.PeerId);
       if not Assigned(APeer) or (APeer.Id <> AData.Context.PeerId) then
       begin
         RejectPendingBusiness(AData, sfrMissingPeer);

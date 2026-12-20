@@ -1,9 +1,7 @@
 ﻿program Netel;
 
 uses
-  System.SysUtils,
-  Winapi.Windows,
-  Vcl.Forms,
+  Netel.Startup in 'UI\Netel.Startup.pas',
   P2P.SingleInstance in 'UI\P2P.SingleInstance.pas',
   P2P.ErrorForm in 'UI\P2P.ErrorForm.pas' {ErrorForm},
   P2P.StableForm in 'UI\P2P.StableForm.pas' {StableForm},
@@ -175,113 +173,6 @@ uses
 const
   NETEL_VERSION = '1.0.6';
 
-{ Purpose: Report a startup check failure. Usage: Automated VCL startup.
-  Method: Write the exception to the redirected standard error handle. }
-procedure WriteStartupError(const AError: Exception);
-var
-  ABytes: TBytes;
-  AWritten: DWORD;
-  AOutputHandle: THandle;
 begin
-  AOutputHandle := GetStdHandle(STD_ERROR_HANDLE);
-  if (AOutputHandle = 0) or (AOutputHandle = INVALID_HANDLE_VALUE) then
-    Exit;
-  ABytes := TEncoding.UTF8.GetBytes(AError.ClassName + ': ' + AError.Message + sLineBreak);
-  WriteFile(AOutputHandle, ABytes[0], Length(ABytes), AWritten, nil);
-end;
-
-{作用：迁移旧默认配置。使用位置：持有数据库单实例锁后。
- 实现方法：同目录完整复制原文，再以不覆盖方式提交新文件。写入时间：2026-12-06 00:03。}
-procedure ImportLegacyConfig(const ALegacy, ATarget: string);
-var
-  AId: TGUID;
-  ATemporary: string;
-begin
-  CreateGUID(AId);
-  ATemporary := ATarget + GUIDToString(AId) + '.tmp';
-  try
-    if not CopyFile(PChar(ALegacy), PChar(ATemporary), True) then
-      RaiseLastOSError;
-    if not MoveFileEx(PChar(ATemporary), PChar(ATarget), MOVEFILE_WRITE_THROUGH) then
-      RaiseLastOSError;
-  finally
-    if FileExists(ATemporary) then
-      Winapi.Windows.DeleteFile(PChar(ATemporary));
-  end;
-end;
-
-var
-  AMain: TP2PMainForm;
-  ASettings: TAppSettings;
-  AInstance: TP2PSingleInstance;
-  AConfig, AReadConfig, ALegacyConfig, ADatabasePath: string;
-  ACheckStartup: Boolean;
-begin
-  Application.Initialize;
-  Application.Title := 'Netel';
-  Application.MainFormOnTaskbar := True;
-  AConfig := ParamStr(1);
-  ACheckStartup := ParamStr(2) = '--check-startup';
-  if AConfig = '--check-startup' then
-  begin
-    ACheckStartup := True;
-    AConfig := '';
-  end;
-  try
-    if AConfig = '' then
-      AConfig := ExtractFilePath(ParamStr(0)) + 'Netel.txt';
-    AConfig := ExpandFileName(AConfig);
-    if SameText(ExtractFileName(AConfig), 'DelphiP2P.txt') then
-      AConfig := ExtractFilePath(AConfig) + 'Netel.txt';
-    AReadConfig := AConfig;
-    if SameText(ExtractFileName(AConfig), 'Netel.txt') and not FileExists(AConfig) then
-    begin
-      ALegacyConfig := ExtractFilePath(AConfig) + 'DelphiP2P.txt';
-      if FileExists(ALegacyConfig) then
-        AReadConfig := ALegacyConfig;
-    end;
-    ASettings := TAppSettings.Create;
-    try
-      ASettings.LoadFromFile(AReadConfig, False);
-      ADatabasePath := ASettings.ResolvedDatabasePath;
-    finally
-      ASettings.Free;
-    end;
-    AInstance := TP2PSingleInstance.Create(ADatabasePath, not ACheckStartup);
-    try
-      if AInstance.IsPrimary then
-      begin
-        if AReadConfig <> AConfig then
-          ImportLegacyConfig(AReadConfig, AConfig);
-        Application.CreateForm(TP2PMainForm, AMain);
-        try
-          Application.ShowMainForm := not ACheckStartup;
-          if not ACheckStartup then
-          begin
-            AInstance.AttachMainForm(AMain);
-            AMain.TrayIcon.Icon.Assign(Application.Icon);
-            AMain.TrayIcon.Visible := True;
-          end;
-          AMain.StartCommunications(AConfig, ACheckStartup, NETEL_VERSION);
-          Application.Run;
-        finally
-          AInstance.DetachMainForm;
-          AMain.Free;
-        end;
-      end
-      else if ACheckStartup then
-        raise EInvalidOpException.Create('已存在使用此数据库的 Netel 实例');
-    finally
-      AInstance.Free;
-    end;
-  except
-    on AError: Exception do
-    begin
-      if ACheckStartup then
-        WriteStartupError(AError)
-      else
-        Application.ShowException(AError);
-      ExitCode := 1;
-    end;
-  end;
+  RunNetel(NETEL_VERSION);
 end.

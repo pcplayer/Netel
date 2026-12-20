@@ -18,7 +18,7 @@ uses
   P2P.Desktop.Access, P2P.Desktop.Grants,
   P2P.Desktop.Types, P2P.Desktop.Input, P2P.Desktop.Stream.Intf, Netel.Rdp.Service,
   Netel.Voice.Intf, Netel.Voice.Dialog,
-  Netel.Vpn.Bridge, Netel.Vpn.Commands, Netel.Vpn.AccessPage, Netel.OwnerServices;
+  Netel.Vpn.Bridge, Netel.Vpn.Commands, Netel.Vpn.AccessPage, Netel.OwnerServices, P2P.Peer.Intf;
 
 type
   TP2PMainForm = class(TForm, ICommReceiver)
@@ -84,7 +84,7 @@ type
     procedure ShowBoard(ASender: TObject);
   private
     FWorker: TCommWorker;
-    FConfigPath, FSelectedPeerStatus: string;
+    FSelectedPeerStatus: string;
     FServices: TNetelOwnerServices; // 借用 Worker 持有的服务，只在通讯线程读取。
     FVoiceDialog: TNetelVoiceDialog;
     FVoiceBusy: Boolean;
@@ -117,16 +117,17 @@ type
     FFileSelection, FBlogSelection, FToolSelection: Integer;
     FTitleOrigin, FWindowOrigin: TPoint;
     FTitleMoved: Boolean;
-    FLocalAvatar: string;
+    FLocalProfile: TPeerProfile;
     FFriendProfileVersion: UInt64;
-    FFriendProfileData: TDictionary<string, TFriendProfile>;
+    FFriendProfiles: TArray<TPeerProfile>;
+    FFriendProfileIndex: TDictionary<string, Integer>;
     FChatAvatarPictures: TObjectDictionary<string, TPicture>;
     FIdentityForm: TNetelIdentityPage;
     FFriendFrame: TFriendRequestsFrame;
     FPeerDatabaseForm: TNetelPeerDatabasePage;
     FCheckStartup: Boolean;
     FNavigationPage: Integer;
-    FLocalId, FLocalName, FSelectedPeer: string;
+    FSelectedPeer: string;
     FSelectedPeerForcePlain: Boolean;
     FChatBubbleVariants: TChatBubbleVariants;
     FFileForm: TFileTransferForm;
@@ -154,7 +155,7 @@ type
     procedure SubmitVpnGrant(AAction: TVpnGrantAction; const ARow: TVpnGrantRow);
     procedure RefreshVpnActions;
     procedure QueueVpnParameters(const AParameters: TNetelVpnParameters);
-    procedure SubmitVpn(AOperation: TVpnOperation; const APeer, AOriginal: string;
+    procedure SubmitVpn(AOperation: TVpnOperation; const APeer: string; const AOriginal: TSettingsSnapshot;
       const AInput: TNetelVpnParameters);
     procedure QueueVoiceNotice(const ANotice: TVoiceNotice);
     procedure SubmitVoice(AAction: TVoiceAction; const APeer, ACallId: string);
@@ -192,13 +193,12 @@ type
     procedure ChooseFile(ASender: TObject; AIndex: Integer);
     procedure ChooseBlog(ASender: TObject; AIndex: Integer);
     procedure ChooseTool(ASender: TObject; AIndex: Integer);
-    procedure ApplyLocalAvatar(const AEncoded: string);
+    procedure ApplyLocalProfile(const AProfile: TPeerProfile);
     procedure ApplyFriendProfiles(const AView: TCommView);
+    function TryGetFriendProfile(const APeerId: string; out AProfile: TPeerProfile): Boolean;
     procedure RefreshChatAvatars;
     function ResolveChatAvatar(const APeerId: string; AOutgoing: Boolean): TPicture;
     procedure SaveLocalAvatar(const AEncoded: string);
-    procedure SaveLocalProfile(const AName, ASlogan: string);
-    procedure SaveProgramParameters(const AOriginalText: string; const AChanges: TArray<string>);
     procedure SubmitDesktopGrant(AAction: TGrantAction; const AGrant: TDesktopAccessGrant);
     procedure TitleMouseDown(ASender: TObject; AButton: TMouseButton;
       AShift: TShiftState; AX, AY: Integer);
@@ -252,8 +252,7 @@ type
     procedure RefreshFileTransfers;
   public
     constructor Create(AOwner: TComponent); override;
-    procedure StartCommunications(const AConfig: string; ACheckStartup: Boolean;
-  const AAppVersion: string);
+    procedure StartCommunications(ACheckStartup: Boolean; const AAppVersion: string);
     destructor Destroy; override;
   end;
 
@@ -324,7 +323,7 @@ function TP2PMainForm.PeerSecurityCaption(const AId: string): string;
 var
   AIndex: Integer;
 begin
-  if AId = FLocalId then
+  if AId = FLocalProfile.PeerId then
     Exit('');
   for AIndex := 0 to High(FPeerLinks) do
     if FContacts[AIndex].Id = AId then
@@ -344,7 +343,7 @@ constructor TP2PMainForm.Create(AOwner: TComponent);
 begin
   inherited Create(AOwner);
   FChatFrames := TObjectDictionary<string, TChatFrame>.Create([doOwnsValues]);
-  FFriendProfileData := TDictionary<string, TFriendProfile>.Create;
+  FFriendProfileIndex := TDictionary<string, Integer>.Create;
   FChatAvatarPictures := TObjectDictionary<string, TPicture>.Create([doOwnsValues]);
   FBoardForms := TObjectDictionary<string, TBoardForm>.Create([doOwnsValues]);
   FDesktopFrames := TDictionary<TGUID, TDesktopFrame>.Create;
@@ -418,32 +417,19 @@ begin
   ShowMessages(Self);
 end;
 
-{ Purpose: Start application services. Usage: After the main form is created.
-  Method: Subscribe to queued snapshots and start the communications owner. }
-procedure TP2PMainForm.StartCommunications(const AConfig: string; ACheckStartup: Boolean;
-  const AAppVersion: string);
+{作用：启动 Netel 通讯。使用位置：配置加载及主窗体创建之后。
+ 实现方法：订阅通讯快照，启动相应配置的 Worker。写入时间：2026-12-20 20:23（补注）。}
+procedure TP2PMainForm.StartCommunications(ACheckStartup: Boolean; const AAppVersion: string);
 var
-  ASettings: TAppSettings;
   AOwner: ICommOwner;
 begin
-  if not FileExists(AConfig) then
-  begin
-    ASettings := TAppSettings.Create;
-    try
-      ASettings.Name := 'Netel';
-      ASettings.SaveToFile(AConfig);
-    finally
-      ASettings.Free;
-    end;
-  end;
-  FConfigPath := ExpandFileName(AConfig);
   FCheckStartup := ACheckStartup;
   FRestoreSelection := not ACheckStartup;
   HandleNeeded;
   FServices := TNetelOwnerServices.Create(QueueDesktopNotice, QueueDesktopFrame,
     QueueRdpNotice, QueueVpnNotice, QueueVpnParameters, QueueVoiceNotice);
   AOwner := FServices;
-  FWorker := TCommWorker.Create(AConfig, not ACheckStartup, AAppVersion, AOwner);
+  FWorker := TCommWorker.Create(NetelSettings.FileName, not ACheckStartup, AAppVersion, AOwner);
   FWorker.OnView := RefreshView;
   FWorker.OnError := ShowWorkerError;
   if not ACheckStartup then
@@ -513,7 +499,7 @@ var
   AReady, ACurrent: Boolean;
 begin
   AReady := (FSelectedFriendState = cfsConfirmed) and (FSelectedPeer <> '') and
-    (FLocalId <> '') and (FVpnUi.Port > 0) and not FVpnPending and not FClosing;
+    (FLocalProfile.PeerId <> '') and (FVpnUi.Port > 0) and not FVpnPending and not FClosing;
   ACurrent := SameText(FSelectedPeer, FVpnUi.PeerId);
   VpnConnectAction.Enabled := AReady and (FVpnUi.PeerId = '');
   VpnDisconnectAction.Enabled := AReady and ACurrent;
@@ -525,8 +511,9 @@ end;
  实现方法：弹窗前固定身份和配置版本，只提交经过确认的命令。写入时间：2026-12-11 10:09。}
 procedure TP2PMainForm.ContactVpnClick(ASender: TObject);
 var
-  APeer, AName, AOriginal, AText: string;
+  APeer, AName, AText: string;
   AParams: TNetelVpnParameters;
+  AOriginal: TSettingsSnapshot;
   AOperation: TVpnOperation;
   ADialog: TNetelVpnDialog;
 begin
@@ -563,7 +550,7 @@ begin
       end);
     Exit;
   end;
-  AOriginal := '';
+  AOriginal := Default(TSettingsSnapshot);
   if ASender = VpnDisconnectAction then
     AOperation := voDisconnect
   else
@@ -572,10 +559,15 @@ begin
       AOperation := voConnect
     else
       AOperation := voConfigure;
+    if AParams.PeerId = '' then
+    begin
+      AParams := NetelSettings.NetelVpn;
+      AParams.PeerId := '';
+    end;
     if (AOperation = voConfigure) or (AParams.LocalIp = '') or (AParams.PeerIp = '') then
     begin
-      AOriginal := TFile.ReadAllText(FConfigPath, TEncoding.UTF8);
-      SuggestVpnAddresses(AParams, FLocalId, APeer);
+      AOriginal := NetelSettings.EditSnapshot;
+      SuggestVpnAddresses(AParams, FLocalProfile.PeerId, APeer);
       ADialog := TNetelVpnDialog.Create(Self);
       try
         if not ADialog.Edit(AName, APeer, AOperation = voConnect,
@@ -591,7 +583,7 @@ end;
 
 {作用：提交 VPN 变更。使用位置：好友菜单确认后。
  实现方法：Worker 串行保存和换桥，主线程更新参数页与菜单。写入时间：2026-12-11 10:09。}
-procedure TP2PMainForm.SubmitVpn(AOperation: TVpnOperation; const APeer, AOriginal: string;
+procedure TP2PMainForm.SubmitVpn(AOperation: TVpnOperation; const APeer: string; const AOriginal: TSettingsSnapshot;
   const AInput: TNetelVpnParameters);
 begin
   FWorker.Submit(
@@ -599,7 +591,8 @@ begin
      实现方法：使用现有会话管理器和好友证明。写入时间：2026-12-11 10:09。}
     procedure(const ACore: TP2PApplication)
     var
-      ASaved, AErrorText: string;
+      ASaved: TSettingsSnapshot;
+      AErrorText: string;
       AChanges: TArray<string>;
       AUpdated: TNetelVpnParameters;
     begin
@@ -622,7 +615,7 @@ begin
           begin
             FVpnUi := AUpdated;
             if Assigned(FSettingsPage) and (Length(AChanges) > 0) then
-              FSettingsPage.SyncVpnValues(AOriginal, ASaved, AChanges);
+              FSettingsPage.RefreshSavedParameters(AOriginal, ASaved);
           end;
           RefreshVpnActions;
           if AErrorText <> '' then
@@ -1218,7 +1211,7 @@ begin
         APeer := AChat.Members[AValue - 1];
         Break;
       end;
-    if (APeer = '') or (APeer = FLocalId) then
+    if (APeer = '') or (APeer = FLocalProfile.PeerId) then
       Exit;
   end;
   FWorker.Submit(
@@ -1495,7 +1488,7 @@ begin
   if not ShowBoardAction.Enabled or not FChatFrames.TryGetValue(FSelected, AFrame) then
     Exit;
   AForm := BoardFor(FSelected);
-  AForm.BoardFrame.LocalPeerId := FLocalId;
+  AForm.BoardFrame.LocalPeerId := FLocalProfile.PeerId;
   AForm.BoardFrame.DraftPeer := AFrame.DraftPeer;
   if AFrame.DraftPeer <> '' then
     AForm.Caption := '画板 · ' + DescribePeer(AFrame.DraftPeer);
@@ -1614,7 +1607,7 @@ begin
   FDesktopFrames.Free;
   FChatFrames.Free;
   FChatAvatarPictures.Free;
-  FFriendProfileData.Free;
+  FFriendProfileIndex.Free;
   inherited Destroy;
 end;
 
@@ -1952,7 +1945,7 @@ end;
  实现方法：复用列表快照的连接与认证文案。写入时间：2026-12-04 16:00。}
 procedure TP2PMainForm.RefreshContactPage;
 var
-  AProfile: TFriendProfile;
+  AProfile: TPeerProfile;
   AName, ARemark: string;
 begin
   if FSelectedFriendState = cfsConfirmed then
@@ -1964,7 +1957,7 @@ begin
     FContactPage.ShowProfile('', '', '', '', '', '', cfsUnconfirmed, False);
     Exit;
   end;
-  FFriendProfileData.TryGetValue(UpperCase(FSelectedPeer), AProfile);
+  TryGetFriendProfile(FSelectedPeer, AProfile);
   AName := PeerName(FSelectedPeer, AProfile.Name);
   ARemark := '';
   if Assigned(FUiState) then
@@ -2144,21 +2137,20 @@ begin
           FSettingsPage := TNetelSettingsPage.Create(Self);
           Mount(FSettingsPage, Content.PageHost);
           FSettingsPage.OnSaveAvatar := SaveLocalAvatar;
-          FSettingsPage.OnSaveProfile := SaveLocalProfile;
-          FSettingsPage.OnSaveParameters := SaveProgramParameters;
-          FSettingsPage.SetAvatar(FLocalAvatar);
+          FSettingsPage.SetAvatar(FLocalProfile.Encoded);
           AView := FWorker.Snapshot;
-          FSettingsPage.SetProfile(AView.LocalName, AView.LocalSlogan);
+          if AView.LocalProfile.PeerId <> '' then
+            FSettingsPage.RefreshProfile;
         end;
         ActivatePage(FSettingsPage);
         if AIndex = TOOL_WORKING_PARAMETERS then
         begin
           AView := FWorker.Snapshot;
-          FSettingsPage.OpenWorkingParameters(FConfigPath, AView.WorkingParameters,
+          FSettingsPage.OpenWorkingParameters(AView.WorkingParameters,
             AView.DiscoveryServer);
         end
         else
-          FSettingsPage.OpenFor(FConfigPath, AIndex = 0);
+          FSettingsPage.OpenFor(AIndex = 0);
       end;
     1:
       begin
@@ -2206,16 +2198,19 @@ begin
   end;
 end;
 
-{作用：同步用户头像。使用位置：通讯快照及保存成功回调。
- 实现方法：修改时同时刷新导航栏和已经打开的设置页。写入时间：2026-12-04 22:00。}
-procedure TP2PMainForm.ApplyLocalAvatar(const AEncoded: string);
+{作用：同步本机 Peer 的资料快照。使用位置：通讯快照及保存成功回调。
+ 实现方法：一次替换整组资料，头像有变化时刷新有关控件。写入时间：2026-12-20。}
+procedure TP2PMainForm.ApplyLocalProfile(const AProfile: TPeerProfile);
+var
+  AAvatarChanged: Boolean;
 begin
-  if AEncoded = FLocalAvatar then
+  AAvatarChanged := AProfile.Encoded <> FLocalProfile.Encoded;
+  FLocalProfile := AProfile;
+  if not AAvatarChanged then
     Exit;
-  FLocalAvatar := AEncoded;
-  DisplayAvatar(Navigation.AvatarImage, AEncoded);
+  DisplayAvatar(Navigation.AvatarImage, AProfile.Encoded);
   if Assigned(FSettingsPage) then
-    FSettingsPage.SetAvatar(AEncoded);
+    FSettingsPage.SetAvatar(AProfile.Encoded);
   RefreshChatAvatars;
 end;
 
@@ -2223,15 +2218,30 @@ end;
  实现方法：只在版本变化时替换缓存并重绑已打开的聊天行。写入时间：2026-12-04 22:00。}
 procedure TP2PMainForm.ApplyFriendProfiles(const AView: TCommView);
 var
-  AProfile: TFriendProfile;
+  AIndex: Integer;
 begin
   if FFriendProfileVersion = AView.ProfileVersion then
     Exit;
   FFriendProfileVersion := AView.ProfileVersion;
-  FFriendProfileData.Clear;
-  for AProfile in AView.FriendProfiles do
-    FFriendProfileData.Add(AProfile.PeerId, AProfile);
+  FFriendProfiles := AView.FriendProfiles;
+  FFriendProfileIndex.Clear;
+  for AIndex := 0 to High(FFriendProfiles) do
+    FFriendProfileIndex.Add(FFriendProfiles[AIndex].PeerId, AIndex);
   RefreshChatAvatars;
+end;
+
+{作用：按 GUID 读取已发布的好友资料。使用位置：联系人详情和头像显示。
+ 实现方法：索引指向同一个 Worker 快照。写入时间：2026-12-20。}
+function TP2PMainForm.TryGetFriendProfile(const APeerId: string;
+  out AProfile: TPeerProfile): Boolean;
+var
+  AIndex: Integer;
+begin
+  Result := FFriendProfileIndex.TryGetValue(UpperCase(APeerId), AIndex);
+  if Result then
+    AProfile := FFriendProfiles[AIndex]
+  else
+    AProfile := Default(TPeerProfile);
 end;
 
 {作用：刷新聊天头像缓存。使用位置：本机或好友资料变化。
@@ -2252,17 +2262,17 @@ const
   MAX_AVATAR_PICTURES = 128;
 var
   AKey, AEncoded: string;
-  AProfile: TFriendProfile;
+  AProfile: TPeerProfile;
 begin
   if AOutgoing then
   begin
-    AKey := FLocalId;
-    AEncoded := FLocalAvatar;
+    AKey := FLocalProfile.PeerId;
+    AEncoded := FLocalProfile.Encoded;
   end
   else
   begin
     AKey := UpperCase(APeerId);
-    if FFriendProfileData.TryGetValue(AKey, AProfile) then
+    if TryGetFriendProfile(AKey, AProfile) then
       AEncoded := AProfile.Encoded;
   end;
   if AEncoded = '' then
@@ -2285,7 +2295,7 @@ end;
  实现方法：通过 Worker 写入用户资料，返回主线程后显示保存结果。写入时间：2026-12-04 22:00。}
 procedure TP2PMainForm.SaveLocalAvatar(const AEncoded: string);
 begin
-  if not Assigned(FWorker) or (FLocalId = '') then
+  if not Assigned(FWorker) or (FLocalProfile.PeerId = '') then
   begin
     FSettingsPage.AvatarSaved('通讯尚未就绪，请在启动完成后重试');
     Exit;
@@ -2296,9 +2306,11 @@ begin
     procedure(const ACore: TP2PApplication)
     var
       AErrorText: string;
+      AProfile: TPeerProfile;
     begin
       try
         ACore.SaveLocalAvatar(AEncoded);
+        AProfile := ACore.LocalProfile;
       except
         on AError: Exception do
           AErrorText := AError.Message;
@@ -2311,67 +2323,8 @@ begin
           if FClosing then
             Exit;
           if AErrorText = '' then
-            ApplyLocalAvatar(AEncoded);
+            ApplyLocalProfile(AProfile);
           FSettingsPage.AvatarSaved(AErrorText);
-        end);
-    end);
-end;
-
-{作用：保存名字与签名。使用位置：个人资料页面。
- 实现方法：由通讯所有者提交资料块，再回到 VCL 线程反馈结果。写入时间：2026-12-04。}
-procedure TP2PMainForm.SaveLocalProfile(const AName, ASlogan: string);
-begin
-  if not Assigned(FWorker) or (FLocalId = '') then
-  begin
-    FSettingsPage.ProfileSaved('', '', '通讯尚未就绪，请在启动完成后重试');
-    Exit;
-  end;
-  FWorker.Submit(
-    procedure(const ACore: TP2PApplication)
-    var
-      AErrorText: string;
-    begin
-      try
-        ACore.SaveLocalProfile(AName, ASlogan);
-      except
-        on AError: Exception do
-          AErrorText := AError.Message;
-      end;
-      TThread.Queue(FWorker,
-        procedure
-        begin
-          if not FClosing then
-            FSettingsPage.ProfileSaved(AName, ASlogan, AErrorText);
-        end);
-    end);
-end;
-
-{作用：提交参数页的编辑。使用位置：程序参数保存按钮。
- 实现方法：把配置基线和更改交给通讯线程，回到 VCL 时显示结果。
- 写入时间：2026-12-10 13:29。}
-procedure TP2PMainForm.SaveProgramParameters(const AOriginalText: string;
-  const AChanges: TArray<string>);
-begin
-  if not Assigned(FWorker) or FClosing then
-    raise EInvalidOpException.Create('通讯尚未就绪，请在启动完成后重试');
-  FWorker.Submit(
-    procedure(const ACore: TP2PApplication)
-    var
-      ASavedText, AErrorText: string;
-      AH264Changes: Integer;
-    begin
-      AH264Changes := 0;
-      try
-        ASavedText := ACore.SaveProgramParameters(AOriginalText, AChanges, AH264Changes);
-      except
-        on AError: Exception do
-          AErrorText := AError.Message;
-      end;
-      TThread.Queue(FServices.Worker,
-        procedure
-        begin
-          if not FClosing then
-            FSettingsPage.ParametersSaved(AChanges, ASavedText, AErrorText, AH264Changes);
         end);
     end);
 end;
@@ -2441,7 +2394,7 @@ var
 begin
   APeer := FContactList.MenuPeerId;
   if not Assigned(FWorker) or (APeer = '') or not SameText(APeer, FSelectedPeer) or
-    (FLocalId = '') or SameText(APeer, FLocalId) then
+    (FLocalProfile.PeerId = '') or SameText(APeer, FLocalProfile.PeerId) then
     Exit;
   case FSelectedFriendState of
     cfsPending: FContactList.OpenFriendRequests;
@@ -2474,7 +2427,7 @@ begin
   AId := FSelectedPeer;
   if not InputQuery('添加好友', '请输入对方的 Peer GUID', AId) then
     Exit;
-  if not Assigned(FWorker) or (FLocalId = '') then
+  if not Assigned(FWorker) or (FLocalProfile.PeerId = '') then
   begin
     MessageDlg('通讯尚未就绪，请在启动完成后重试。', mtInformation, [mbOK], 0);
     Exit;
@@ -2487,7 +2440,7 @@ begin
     MessageDlg('请输入有效的 Peer GUID。', mtInformation, [mbOK], 0);
     Exit;
   end;
-  if SameText(AId, FLocalId) then
+  if SameText(AId, FLocalProfile.PeerId) then
   begin
     MessageDlg('不能添加自己。', mtInformation, [mbOK], 0);
     Exit;
@@ -2592,11 +2545,11 @@ end;
 function TP2PMainForm.PeerLabel(const AId: string; AIncludeName: Boolean;
   out AOriginalLabel: string): string;
 var
-  AProfile: TFriendProfile;
+  AProfile: TPeerProfile;
   ARemark: string;
 begin
   AOriginalLabel := '我';
-  if AId = FLocalId then
+  if AId = FLocalProfile.PeerId then
     Exit(AOriginalLabel);
 
   ARemark := '';
@@ -2606,7 +2559,7 @@ begin
   if (ARemark <> '') and not AIncludeName then
     Exit(ARemark);
 
-  FFriendProfileData.TryGetValue(UpperCase(AId), AProfile);
+  TryGetFriendProfile(AId, AProfile);
   Result := PeerName(AId, AProfile.Name);
   if ARemark = '' then
     AOriginalLabel := Result
@@ -2637,10 +2590,10 @@ end;
  写入时间：2026-12-05 00:55。}
 procedure TP2PMainForm.SetSidebarAvatar(var ARow: TSidebarRow; const APeerId: string);
 var
-  AProfile: TFriendProfile;
+  AProfile: TPeerProfile;
 begin
   ARow.AvatarId := APeerId;
-  ARow.HasAvatar := FFriendProfileData.TryGetValue(UpperCase(APeerId), AProfile) and
+  ARow.HasAvatar := TryGetFriendProfile(APeerId, AProfile) and
     (AProfile.Encoded <> '');
 end;
 
@@ -2822,7 +2775,7 @@ begin
   begin
     AChat := Default(TChatInfo);
     AChat.Id := FSelected;
-    AChat.Members := [FLocalId, AFrame.DraftPeer];
+    AChat.Members := [FLocalProfile.PeerId, AFrame.DraftPeer];
     AChat.Title := DescribePeer(AFrame.DraftPeer);
     for AKnown in FChats do
       if AKnown.Id = FSelected then
@@ -2834,7 +2787,7 @@ begin
     ShowBoardAction.Enabled := not AChat.Closed;
     AGroupVoice := AChat.IsGroup and not AChat.Closed;
     Content.DesktopButton.Enabled := not AChat.Closed;
-    AOwner := not AChat.Closed and AChat.IsGroup and (AChat.Owner = FLocalId);
+    AOwner := not AChat.Closed and AChat.IsGroup and (AChat.Owner = FLocalProfile.PeerId);
     AUpdate := TChatPinData.Create;
     AData := AUpdate;
     AUpdate.Kind := cpHeader;
@@ -2849,7 +2802,7 @@ begin
       AUpdate.Text := AUpdate.Text + Format('  · %d 位成员', [Length(AChat.Members)]);
       if not AChat.Closed then
         AUpdate.GroupMembers := GroupMemberRows(AChat.Members, FContacts,
-          FLocalId, FLocalName, DescribePeer);
+          FLocalProfile.PeerId, FLocalProfile.Name, DescribePeer);
       for AMember in AChat.Members do
         AUpdate.Hint := AUpdate.Hint + DescribePeer(AMember) +
           PeerSecurityCaption(AMember) + sLineBreak;
@@ -2944,7 +2897,7 @@ var
   AMember: string;
 begin
   for AMember in AChat.Members do
-    if AMember <> FLocalId then
+    if AMember <> FLocalProfile.PeerId then
       Exit(AMember);
   Result := '';
 end;
@@ -2976,7 +2929,7 @@ begin
     begin
       if AChat.IsGroup then
       begin
-        if AChat.Owner <> FLocalId then
+        if AChat.Owner <> FLocalProfile.PeerId then
           Exit;
         AName := AChat.Title;
         if InputQuery('编辑群名', '群名', AName) then
@@ -3041,7 +2994,7 @@ var
   ALastChat: string;
   AChat: TChatInfo;
 begin
-  if not FRestoreSelection or (FLocalId = '') then
+  if not FRestoreSelection or (FLocalProfile.PeerId = '') then
     Exit;
   FRestoreSelection := False;
   ALastChat := FUiState.ReadString('Window', 'SelectedChat', '');
@@ -3314,7 +3267,7 @@ begin
     FStatus.Caption := '请选择联系人';
     Exit;
   end;
-  AId := TDirectChatSession.SharedId(FLocalId, APeer);
+  AId := TDirectChatSession.SharedId(FLocalProfile.PeerId, APeer);
   ShowMessages(nil);
   for AChat in FChats do
     if AChat.Id = AId then
@@ -3379,7 +3332,7 @@ begin
     ATitle := '选择要邀请的联系人';
     AEmptyText := '没有可邀请的联系人。请先添加联系人，或确认联系人是否已在群里。';
     for APeer in FContacts do
-      if (APeer.Id <> FLocalId) and (IndexText(APeer.Id, AMembers) < 0) then
+      if (APeer.Id <> FLocalProfile.PeerId) and (IndexText(APeer.Id, AMembers) < 0) then
         AOptions := AOptions + [APeer.Id];
   end
   else
@@ -3387,7 +3340,7 @@ begin
     ATitle := '选择要移除的成员';
     AEmptyText := '群里目前没有可移除的成员。';
     for AId in AMembers do
-      if AId <> FLocalId then
+      if AId <> FLocalProfile.PeerId then
         AOptions := AOptions + [AId];
   end;
   if Length(AOptions) = 0 then
@@ -3649,7 +3602,8 @@ var
   AView: TCommView;
   AIndex: Integer;
   AChat: TChatInfo;
-  AFound, AWasOpen, AProfileChanged: Boolean;
+  AFound, AWasOpen, AProfileChanged, ARefreshHeader: Boolean;
+  ABubbleVariants: TChatBubbleVariants;
   AFrame: TChatFrame;
 begin
   if FClosing then
@@ -3660,21 +3614,23 @@ begin
     Application.Terminate;
     Exit;
   end;
-  FLocalId := AView.LocalId;
-  FLocalName := AView.LocalName;
-  if not Assigned(FUiState) and (FLocalId <> '') then
+  ApplyLocalProfile(AView.LocalProfile);
+  if not Assigned(FUiState) and (FLocalProfile.PeerId <> '') then
     LoadUiState(AView.UiState);
   if Assigned(FSettingsPage) then
   begin
-    FSettingsPage.SetProfile(AView.LocalName, AView.LocalSlogan);
+    if AView.LocalProfile.PeerId <> '' then
+      FSettingsPage.RefreshProfile;
     FSettingsPage.RefreshWorkingParameters(AView.WorkingParameters, AView.DiscoveryServer);
   end;
   AProfileChanged := FFriendProfileVersion <> AView.ProfileVersion;
-  ApplyLocalAvatar(AView.LocalAvatar);
   ApplyFriendProfiles(AView);
-  FChatBubbleVariants := AView.ChatBubbleVariants;
-  if (AView.LocalName <> '') and (Caption <> 'Netel - ' + AView.LocalName) then
-    Caption := 'Netel - ' + AView.LocalName;
+  ABubbleVariants := NetelSettings.ChatBubbleVariants;
+  ARefreshHeader := (FChatBubbleVariants.Incoming <> ABubbleVariants.Incoming) or
+    (FChatBubbleVariants.Outgoing <> ABubbleVariants.Outgoing);
+  FChatBubbleVariants := ABubbleVariants;
+  if (FLocalProfile.Name <> '') and (Caption <> 'Netel - ' + FLocalProfile.Name) then
+    Caption := 'Netel - ' + FLocalProfile.Name;
   if FRestoreSelection or (FVersion <> AView.Version) or AProfileChanged then
   begin
     FVersion := AView.Version;
@@ -3702,12 +3658,13 @@ begin
         SelectChat('');
     end;
     RefreshHeader;
+    ARefreshHeader := False;
     AppendNewHistory;
   end
   else if Length(FPeerLinks) <> Length(AView.PeerLinks) then
   begin
     RefreshLists;
-    RefreshHeader;
+    ARefreshHeader := True;
   end
   else
     for AIndex := 0 to High(FPeerLinks) do
@@ -3720,9 +3677,11 @@ begin
         (FPeerLinks[AIndex].ForcePlain <> AView.PeerLinks[AIndex].ForcePlain) then
       begin
         RefreshLists;
-        RefreshHeader;
+        ARefreshHeader := True;
         Break;
       end;
+  if ARefreshHeader then
+    RefreshHeader;
   RefreshFriends(AView);
   RefreshFileTransfers;
   if (FStableForm <> nil) and FStableForm.Visible and

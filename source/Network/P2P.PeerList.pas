@@ -10,8 +10,8 @@ type
   private
     FItems: TInterfaceList;
     FFactory: TInterfaceFactory<TPeer>;
-    constructor Create;
   public
+    constructor Create;
     destructor Destroy; override;
     class function Instance: TPeerList; static;
     function Find(const AId: string): IPeer;
@@ -30,8 +30,8 @@ uses
 var
   GPeerList: TPeerList;
 
-{作用：建立全程序唯一的 Peer 接口列表及复用工厂。
- 使用位置：单元初始化时。
+{作用：建立一个 Peer 接口列表及复用工厂。
+ 使用位置：应用组装或默认列表初始化。
  实现方法：列表持有活动接口，工厂在接口空闲时重置并复用对象。
  写入时间：2026-11-18 18:44。}
 constructor TPeerList.Create;
@@ -56,8 +56,8 @@ begin
   inherited Destroy;
 end;
 
-{作用：取得全程序唯一的 Peer 管理器。
- 使用位置：所有需要取得 IPeer 的节点。
+{作用：取得默认 Peer 管理器。
+ 使用位置：独立诊断和旧连接入口。
  实现方法：返回单元初始化时创建的对象。
  写入时间：2026-11-18 18:44。}
 class function TPeerList.Instance: TPeerList;

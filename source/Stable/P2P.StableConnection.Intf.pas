@@ -27,7 +27,7 @@ type
     procedure Initialize(const AEndpoint: TPeerEndpoint;
       const ADeliveredChannelsPool: IDeliveredChannelsPool = nil);
     procedure Configure(const ALocalId, AName, ABootId: string;
-      const APool: ICommDataPool; const AOutput: ICommSender);
+      const APool: ICommDataPool; const AOutput: ICommSender; const ALocalPeer: IPeer = nil);
     function GetEndpoint: TPeerEndpoint;
     function UseVerifiedSource(AGeneration: UInt64; const ASource: TPeerEndpoint): Boolean;
     function IsVerifiedSource(const ASource: TPeerEndpoint): Boolean;

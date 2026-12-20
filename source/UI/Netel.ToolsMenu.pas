@@ -3,7 +3,8 @@
 interface
 
 uses
-  System.Classes, Vcl.Controls, Vcl.Forms, Vcl.ActnList, Daisy.VCL.Button, Daisy.Navigation;
+  System.Classes, Vcl.Controls, Vcl.Forms, Vcl.ActnList, Daisy.VCL.Button, Daisy.Navigation,
+  System.Actions, Daisy.VCL.Control;
 
 const
   TOOL_WORKING_PARAMETERS = 4;

@@ -3,12 +3,17 @@
 interface
 
 uses
-  System.SyncObjs, P2P.Comm.Intf, P2P.Peer.Intf;
+  System.SysUtils, System.SyncObjs, P2P.Peer.Intf;
 
 type
   TPeer = class(TInterfacedObject, IPeer)
   private
-    FLock: TCriticalSection;
+    FLock, FProfileWrite: TCriticalSection;
+    FProfile: TPeerProfile;
+    FProfileChanged: Boolean;
+    FProfileFriends: TFunc<TArray<string>>;
+    FProfileOnline: TFunc<string, Boolean>;
+    FProfileNotify: TPeerProfileNotice;
     FId: string;
     FEndpoint: TPeerEndpoint;
     function GetId: string;
@@ -18,13 +23,23 @@ type
     constructor Create;
     destructor Destroy; override;
     procedure Initialize(const AId: string; const AEndpoint: TPeerEndpoint);
+    function GetProfile: TPeerProfile;
+    function UpdateProfile(const AProfile: TPeerProfile; AFields: TPeerProfileFields;
+      const APersist: TProc<TPeerProfile> = nil): Boolean;
+    procedure ConfigureProfileNotices(const AFriends: TFunc<TArray<string>>;
+      const AOnline: TFunc<string, Boolean>; ANotify: TPeerProfileNotice);
+    procedure PumpProfileNotices;
     procedure Reset;
   end;
+
+function EncodePeerProfile(const AProfile: TPeerProfile): string;
+function DecodePeerProfile(const AId, AText: string; out AProfile: TPeerProfile): Boolean;
+function ValidPeerAvatar(const AEncoded: string): Boolean;
 
 implementation
 
 uses
-  System.SysUtils;
+  System.JSON, System.NetEncoding, P2P.Protocol;
 
 {作用：建立 Peer 对象和端点保护锁。
  使用位置：Peer 专用接口工厂创建对象时。
@@ -34,6 +49,7 @@ constructor TPeer.Create;
 begin
   inherited Create;
   FLock := TCriticalSection.Create;
+  FProfileWrite := TCriticalSection.Create;
 end;
 
 {作用：释放 Peer 对象持有的锁。
@@ -42,6 +58,7 @@ end;
  写入时间：2026-11-18 00:20。}
 destructor TPeer.Destroy;
 begin
+  FProfileWrite.Free;
   FLock.Free;
   inherited Destroy;
 end;
@@ -116,9 +133,172 @@ begin
   FLock.Acquire;
   try
     FId := '';
+    FProfile := Default(TPeerProfile);
+    FProfileFriends := nil;
+    FProfileOnline := nil;
+    FProfileNotify := nil;
+    FProfileChanged := False;
     FEndpoint := Default(TPeerEndpoint);
   finally
     FLock.Release;
+  end;
+end;
+
+{作用：读取同一版本的 Peer 资料。使用位置：界面快照、握手、发现和资料应答。
+ 实现方法：短锁内复制整组字段。写入时间：2026-12-20。}
+function TPeer.GetProfile: TPeerProfile;
+begin
+  FLock.Acquire;
+  try
+    Result := FProfile;
+    Result.PeerId := FId;
+  finally
+    FLock.Release;
+  end;
+end;
+
+{作用：合并并提交 Peer 资料。使用位置：本机编辑、启动恢复和远端同步。
+ 实现方法：按写入锁串行合并和持久化，成功后以短锁发布。写入时间：2026-12-20。}
+function TPeer.UpdateProfile(const AProfile: TPeerProfile; AFields: TPeerProfileFields;
+  const APersist: TProc<TPeerProfile>): Boolean;
+var
+  APrevious, ANext: TPeerProfile;
+begin
+  FProfileWrite.Acquire;
+  try
+    APrevious := GetProfile;
+    ANext := APrevious;
+    if pfName in AFields then
+      ANext.Name := AProfile.Name;
+    if pfSlogan in AFields then
+      ANext.Slogan := AProfile.Slogan;
+    if pfAvatar in AFields then
+      ANext.Encoded := AProfile.Encoded;
+    Result := (ANext.Name <> APrevious.Name) or (ANext.Slogan <> APrevious.Slogan) or
+      (ANext.Encoded <> APrevious.Encoded);
+    if not Result then
+      Exit;
+    if Assigned(APersist) then
+      APersist(ANext);
+    FLock.Acquire;
+    try
+      ANext.PeerId := '';
+      FProfile := ANext;
+      FProfileChanged := Assigned(FProfileNotify);
+    finally
+      FLock.Release;
+    end;
+  finally
+    FProfileWrite.Release;
+  end;
+end;
+
+{作用：为本机 Peer 接入好友范围及发送入口。使用位置：应用组装和关闭。
+ 实现方法：仅保存回调，不执行网络操作。写入时间：2026-12-20。}
+procedure TPeer.ConfigureProfileNotices(const AFriends: TFunc<TArray<string>>;
+  const AOnline: TFunc<string, Boolean>; ANotify: TPeerProfileNotice);
+begin
+  FLock.Acquire;
+  try
+    FProfileFriends := AFriends;
+    FProfileOnline := AOnline;
+    if Assigned(AFriends) and Assigned(AOnline) then
+      FProfileNotify := ANotify
+    else
+      FProfileNotify := nil;
+    FProfileChanged := False;
+  finally
+    FLock.Release;
+  end;
+end;
+
+{作用：通知当前在线的已确认好友。使用位置：通讯所有者循环。
+ 实现方法：合并待通知的变更，在锁外读取在线状态并发出通知。写入时间：2026-12-20。}
+procedure TPeer.PumpProfileNotices;
+var
+  AFriends: TFunc<TArray<string>>;
+  AOnline: TFunc<string, Boolean>;
+  ANotify: TPeerProfileNotice;
+  APeerId: string;
+begin
+  FLock.Acquire;
+  try
+    if not FProfileChanged then
+      Exit;
+    FProfileChanged := False;
+    AFriends := FProfileFriends;
+    AOnline := FProfileOnline;
+    ANotify := FProfileNotify;
+  finally
+    FLock.Release;
+  end;
+  for APeerId in AFriends() do
+    if AOnline(APeerId) then
+      ANotify(APeerId);
+end;
+
+{作用：编码 Peer 资料。使用位置：RPC 应答和持久化。
+ 实现方法：沿用名字、签名及头像三个 JSON 字段。写入时间：2026-12-20。}
+function EncodePeerProfile(const AProfile: TPeerProfile): string;
+var
+  AJson: TJSONObject;
+begin
+  AJson := TJSONObject.Create;
+  try
+    AJson.AddPair('name', TJSONString.Create(AProfile.Name));
+    AJson.AddPair('slogan', TJSONString.Create(AProfile.Slogan));
+    AJson.AddPair('avatar', TJSONString.Create(AProfile.Encoded));
+    Result := AJson.ToJSON;
+  finally
+    AJson.Free;
+  end;
+end;
+
+{作用：验证头像大小和 JPEG 格式。使用位置：资料写入和解码。
+ 实现方法：允许空头像，校验非空头像的编码、长度和尺寸。写入时间：2026-12-20。}
+function ValidPeerAvatar(const AEncoded: string): Boolean;
+var
+  AImage: TBytes;
+begin
+  if AEncoded = '' then
+    Exit(True);
+  if Length(AEncoded) > 65536 then
+    Exit(False);
+  try
+    AImage := TNetEncoding.Base64.DecodeStringToBytes(AEncoded);
+  except
+    on EConvertError do
+      Exit(False);
+  end;
+  Result := (Length(AImage) <= FRIEND_AVATAR_MAX_BYTES) and
+    IsChatJpeg(AImage, FRIEND_AVATAR_PIXELS);
+end;
+
+{作用：解码已确定来源的 Peer 资料。使用位置：缓存恢复和资料拉取。
+ 实现方法：验证原协议字段和长度，身份取自调用方确认的来源。写入时间：2026-12-20。}
+function DecodePeerProfile(const AId, AText: string; out AProfile: TPeerProfile): Boolean;
+var
+  AJson: TJSONValue;
+begin
+  AProfile := Default(TPeerProfile);
+  if (AText = '') or (TEncoding.UTF8.GetByteCount(AText) >= FRIEND_PROFILE_MAX_BYTES) then
+    Exit(False);
+  AJson := TJSONObject.ParseJSONValue(AText);
+  try
+    Result := (AJson is TJSONObject) and
+      AJson.TryGetValue<string>('name', AProfile.Name) and
+      AJson.TryGetValue<string>('slogan', AProfile.Slogan) and
+      AJson.TryGetValue<string>('avatar', AProfile.Encoded) and
+      (Trim(AProfile.Name) <> '') and
+      (TEncoding.UTF8.GetByteCount(AProfile.Name) <= FRIEND_PROFILE_NAME_MAX_BYTES) and
+      (TEncoding.UTF8.GetByteCount(AProfile.Slogan) <= FRIEND_PROFILE_SLOGAN_MAX_BYTES) and
+      not AProfile.Name.Contains(#13) and not AProfile.Name.Contains(#10) and
+      not AProfile.Slogan.Contains(#13) and not AProfile.Slogan.Contains(#10) and
+      ValidPeerAvatar(AProfile.Encoded);
+    if Result then
+      AProfile.PeerId := AId;
+  finally
+    AJson.Free;
   end;
 end;
 

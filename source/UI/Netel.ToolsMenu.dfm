@@ -1,21 +1,29 @@
-﻿object NetelToolsMenu: TNetelToolsMenu
+object NetelToolsMenu: TNetelToolsMenu
+  Left = 0
+  Top = 0
   Width = 298
   Height = 540
-  ParentBackground = False
   Color = 16250871
+  ParentBackground = False
+  ParentColor = False
+  TabOrder = 0
+  DesignSize = (
+    298
+    540)
   object ProfileButton: TDaisyButton
-    Tag = 0
     Left = 10
     Top = 10
     Width = 278
     Height = 38
+    Cursor = crHandPoint
     Anchors = [akLeft, akTop, akRight]
-    Caption = ''
-    Action = ProfileAction
     ParentShowHint = False
     ShowHint = True
-    Style = dsSoft
     TabOrder = 0
+    TabStop = True
+    Style = dsSoft
+    Action = ProfileAction
+    Caption = #20010#20154#36164#26009
   end
   object ParametersButton: TDaisyButton
     Tag = 3
@@ -23,13 +31,15 @@
     Top = 54
     Width = 278
     Height = 38
+    Cursor = crHandPoint
     Anchors = [akLeft, akTop, akRight]
-    Caption = ''
-    Action = ParametersAction
     ParentShowHint = False
     ShowHint = True
-    Style = dsSoft
     TabOrder = 1
+    TabStop = True
+    Style = dsSoft
+    Action = ParametersAction
+    Caption = #31243#24207#21442#25968
   end
   object WorkingParametersButton: TDaisyButton
     Tag = 4
@@ -37,13 +47,15 @@
     Top = 98
     Width = 278
     Height = 38
+    Cursor = crHandPoint
     Anchors = [akLeft, akTop, akRight]
-    Caption = ''
-    Action = WorkingParametersAction
     ParentShowHint = False
     ShowHint = True
-    Style = dsSoft
     TabOrder = 2
+    TabStop = True
+    Style = dsSoft
+    Action = WorkingParametersAction
+    Caption = #24403#21069#24037#20316#21442#25968
   end
   object StableButton: TDaisyButton
     Tag = 1
@@ -51,13 +63,15 @@
     Top = 142
     Width = 278
     Height = 38
+    Cursor = crHandPoint
     Anchors = [akLeft, akTop, akRight]
-    Caption = ''
-    Action = StableAction
     ParentShowHint = False
     ShowHint = True
-    Style = dsSoft
     TabOrder = 3
+    TabStop = True
+    Style = dsSoft
+    Action = StableAction
+    Caption = 'Stable '#32479#35745
   end
   object PeerDatabaseButton: TDaisyButton
     Tag = 2
@@ -65,13 +79,15 @@
     Top = 186
     Width = 278
     Height = 38
+    Cursor = crHandPoint
     Anchors = [akLeft, akTop, akRight]
-    Caption = ''
-    Action = PeerDatabaseAction
     ParentShowHint = False
     ShowHint = True
-    Style = dsSoft
     TabOrder = 4
+    TabStop = True
+    Style = dsSoft
+    Action = PeerDatabaseAction
+    Caption = 'Peer '#25968#25454#24211
   end
   object UnattendedButton: TDaisyButton
     Tag = 5
@@ -79,13 +95,15 @@
     Top = 230
     Width = 278
     Height = 38
+    Cursor = crHandPoint
     Anchors = [akLeft, akTop, akRight]
-    Caption = ''
-    Action = UnattendedAction
     ParentShowHint = False
     ShowHint = True
-    Style = dsSoft
     TabOrder = 5
+    TabStop = True
+    Style = dsSoft
+    Action = UnattendedAction
+    Caption = #26080#20154#20540#23432#36828#31243#26700#38754
   end
   object VpnAccessButton: TDaisyButton
     Tag = 6
@@ -93,20 +111,21 @@
     Top = 274
     Width = 278
     Height = 38
+    Cursor = crHandPoint
     Anchors = [akLeft, akTop, akRight]
-    Caption = ''
-    Action = VpnAccessAction
-    Style = dsSoft
     TabOrder = 6
+    TabStop = True
+    Style = dsSoft
+    Action = VpnAccessAction
+    Caption = 'VPN '#35775#38382#26435#38480
   end
   object ToolActions: TActionList
     object VpnAccessAction: TAction
       Tag = 6
-      Caption = #86#80#78#32#35775#38382#26435#38480
+      Caption = 'VPN '#35775#38382#26435#38480
       OnExecute = ChooseActionExecute
     end
     object ProfileAction: TAction
-      Tag = 0
       Caption = #20010#20154#36164#26009
       Hint = #20462#25913#20010#20154#21517#31216#12289#31614#21517#21644#22836#20687
       OnExecute = ChooseActionExecute
@@ -114,7 +133,7 @@
     object ParametersAction: TAction
       Tag = 3
       Caption = #31243#24207#21442#25968
-      Hint = #26597#30475#25110#20462#25913#32#78#101#116#101#108#32#31243#24207#37197#32622
+      Hint = #26597#30475#25110#20462#25913' Netel '#31243#24207#37197#32622
       OnExecute = ChooseActionExecute
     end
     object WorkingParametersAction: TAction
@@ -125,14 +144,14 @@
     end
     object StableAction: TAction
       Tag = 1
-      Caption = #83#116#97#98#108#101#32#32479#35745
-      Hint = #26597#30475#32#83#116#97#98#108#101#32#36890#20449#32479#35745
+      Caption = 'Stable '#32479#35745
+      Hint = #26597#30475' Stable '#36890#20449#32479#35745
       OnExecute = ChooseActionExecute
     end
     object PeerDatabaseAction: TAction
       Tag = 2
-      Caption = #80#101#101#114#32#25968#25454#24211
-      Hint = #26597#30475#26412#26426#20445#23384#30340#32#80#101#101#114#32#35760#24405
+      Caption = 'Peer '#25968#25454#24211
+      Hint = #26597#30475#26412#26426#20445#23384#30340' Peer '#35760#24405
       OnExecute = ChooseActionExecute
     end
     object UnattendedAction: TAction

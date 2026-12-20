@@ -1,8 +1,10 @@
-# Netel
+﻿# Netel
 
 [English](README.md) · 简体中文
 
 Netel 是面向 Windows 的点对点通讯客户端，支持聊天、文件传输、语音通话、屏幕分享和远程协助。联系人、聊天记录和其他应用数据保存在本地 Firebird 数据库中。
+
+当前程序基于 Delphi VCL 开发，只能用于 Windows 环境。使用者只需要把界面部分从 VCL 替换为 FMX，理论上可以跨平台使用。当然当前内置的 RDP,  Audio，远程屏幕使用的 H.264 等功能使用了 Windows 系统功能，不能直接使用到其它平台。
 
 ## 主要功能
 

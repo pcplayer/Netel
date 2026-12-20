@@ -9,7 +9,8 @@ uses
   P2P.StableAnomalies, P2P.Settings, P2P.FirebirdStore, P2P.Storage.Intf, P2P.Rpc.Channel,
   P2P.StableConnection.Intf, P2P.PeerDiscovery.Service, P2P.SharedFiles.Intf,
   P2P.SharedFiles.Service, P2P.Blog.Intf, P2P.Blog.Store, P2P.Blog.Service,
-  P2P.Blog.Client, P2P.Identity, P2P.SecureChannel, P2P.SuperNode.Verification;
+  P2P.Blog.Client, P2P.Identity, P2P.SecureChannel, P2P.SuperNode.Verification,
+  P2P.Peer.Intf, P2P.PeerList;
 
 type
   TPeerRowsReady = reference to procedure(const ARows: TArray<TStoredPeer>; const AError: string);
@@ -49,13 +50,21 @@ type
     TProfilePeer = record
       Id, RemoteBoot: string;
       LocalEpoch, RemoteEpoch: UInt64;
+      Notify: Boolean;
+      function SameCall(const AOther: TProfilePeer): Boolean;
     end;
 
-    TProfilePull = class(TThread)
+    TProfileNotice = record
+      PeerId: string;
+      RpcProof: UInt64;
+    end;
+
+    TProfileCall = class(TThread)
     private
       FChannel: TP2PRpcChannel;
       FPeer: TProfilePeer;
       FText, FError: string;
+      FNoticeAccepted: Boolean;
       function Exchange(const ARequest: string): string;
     protected
       procedure Execute; override;
@@ -64,7 +73,10 @@ type
     end;
   private
     FStack: TP2PStack;
-    FSettings: TAppSettings;
+    FLocalSettings: TAppSettings;
+    FStartupPort: Word;
+    FStartupDatabasePath: string;
+    FStartupRelayEnabled, FStartupPeerListEnabled: Boolean;
     FAppVersion: string;
     FConfigPath: string;
     FStore: TFirebirdStore;
@@ -127,7 +139,8 @@ type
     FStartupQuery: Boolean;
     FPeerListRpc: TP2PRpcChannel;
     FProfileQueue: TQueue<TProfilePeer>;
-    FProfilePulls: TObjectList<TProfilePull>;
+    FProfileCalls: TObjectList<TProfileCall>;
+    FProfileNotices: TThreadedQueue<TProfileNotice>;
     FProfilePresence: TDictionary<string, string>;
     FSharedRequests: TThreadedQueue<TSharedDownload>;
     FShareSnapshot: TLocalShares;
@@ -137,7 +150,9 @@ type
     FSharedError, FSharedTransferId, FSharedPeerId: string;
     FStoreRef: IChatStore;
     FLocalId: TGUID;
-    FLocalAvatar: string;
+    FLocalPeer: IPeer;
+    FPeers: TPeerList;
+    FSettingsAttached: Boolean;
     FIdentity: TPeerIdentity;
     FNetwork: IConnections;
     FSessions: ISessionManager;
@@ -181,6 +196,8 @@ type
       AEnableClient, AEnableProfile: Boolean);
     function CreateProfileService(const APeerId: string; ARpcProof: UInt64): IInterface;
     procedure QueueFriendProfile(const APeerId: string);
+    procedure QueueProfileCall(const APeerId: string; ANotify, ARefresh: Boolean);
+    procedure QueueProfileNotice(const APeerId: string);
     procedure FriendProfileOffline(const APeerId: string);
     procedure PumpFriendProfiles;
     function IsCurrentProfilePeer(const APeer: TProfilePeer): Boolean;
@@ -229,7 +246,9 @@ type
       const AEndpoint: TPeerEndpoint);
     procedure StableDelivered(const AData: ICommData; APayloadOffset: Integer);
     function IdentityStateKey: string;
-    function AvatarStateKey: string;
+    function GetLocalAvatar: string;
+    procedure PersistLocalProfile(AProfile: TPeerProfile);
+    function GetSettings: TAppSettings;
     function SigningIdentity: TPeerIdentity;
     function ReadSecurityKey(const APeerId: string): string;
     function SecurityEpoch(const APeerId: string; out ALocal, ARemote: UInt64): Boolean;
@@ -251,16 +270,13 @@ type
 {$ENDIF}
     function DiscoveryServerEndpoint: TPeerEndpoint;
     function WorkingParameters: TWorkingParameters;
-    function DesktopH264Parameters: TDesktopH264Parameters;
-    function RdpListenPort: Word;
-    function NetelVpnParameters: TNetelVpnParameters;
     procedure SaveRuntimeParameters;
-    function SaveProgramParameters(const AOriginalText: string; const AChanges: TArray<string>;
-      out AH264Changes: Integer): string;
+    function LocalProfile: TPeerProfile;
+    property Settings: TAppSettings read GetSettings;
     function LocalName: string;
     function LocalSlogan: string;
-    property LocalAvatar: string read FLocalAvatar;
-    function FriendProfiles: TArray<TFriendProfile>;
+    property LocalAvatar: string read GetLocalAvatar;
+    function FriendProfiles: TArray<TPeerProfile>;
     function ProfileVersion: UInt64;
     procedure RemoveFriend(const APeerId: string);
     procedure SaveLocalAvatar(const AEncoded: string);
@@ -271,7 +287,6 @@ type
     procedure GenerateIdentity(AReplace: Boolean);
     function ImportPeerIdentity(const AIdentity: TPeerPublicIdentity;
       const AConfirmedKey: string; out APrevious: TPeerPublicIdentity): Boolean;
-    function ChatBubbleVariants: TChatBubbleVariants;
     function PeerLink(const AContact: TContact): TPeerLink;
     procedure SetPeerPlainMode(const APeerId: string; AEnabled: Boolean);
     function ReadShares: TLocalShares;
@@ -306,7 +321,7 @@ uses
   System.IOUtils, System.Diagnostics, System.TypInfo, System.NetEncoding, System.Math,
   System.Hash,
   Winapi.Windows,
-  P2P.Json, P2P.Protocol, P2P.Peer.Intf,
+  P2P.Json, P2P.Protocol, P2P.Peer,
   System.Generics.Defaults, P2P.PeerDiscovery.Intf, P2P.Relay.Protocol, P2P.Rpc.Client,
   P2P.SharedFilePath, IdGlobal, P2P.SuperNode.Intf, P2P.SuperNode.Protocol, P2P.HolePunch,
   mormot.crypt.core, mormot.crypt.ecc256r1;
@@ -335,23 +350,28 @@ const
   STARTUP_DIRECT_DETECTION_MS = 5000;
   PEER_PROBE_DISPLAY_MS = 4000;
   STARTUP_WAN_ROUTE_DETECTION_MS = 16000;
-  MAX_PROFILE_PULLS = 4;
+  MAX_PROFILE_CALLS = 4;
+  MAX_PROFILE_NOTICES = 128;
+  PROFILE_NOTICE_BATCH = 24;
 
 type
   TFriendProfileService = class(TInterfacedObject, IFriendProfileService)
   private
     FText: string;
+    FNotify: TFunc<Boolean>;
   public
-    constructor Create(const AText: string);
+    constructor Create(const AText: string; const ANotify: TFunc<Boolean>);
     function FriendProfileGet: string;
+    function FriendProfileChanged: Boolean;
   end;
 
 {作用：绑定本次调用允许访问的资料。使用位置：RPC 服务工厂。
- 实现方法：实例仅持有值快照。写入时间：2026-12-04。}
-constructor TFriendProfileService.Create(const AText: string);
+ 实现方法：持有值快照和本次请求的通知接收入口。写入时间：2026-12-04。}
+constructor TFriendProfileService.Create(const AText: string; const ANotify: TFunc<Boolean>);
 begin
   inherited Create;
   FText := AText;
+  FNotify := ANotify;
 end;
 
 {作用：返回本机完整资料。使用位置：好友上线拉取。
@@ -361,9 +381,24 @@ begin
   Result := FText;
 end;
 
-{作用：建立一次资料拉取。使用位置：通讯所有者启动调用前。
- 实现方法：保留目标连接代次，调用线程仅处理 RPC。写入时间：2026-12-04。}
-constructor TP2PApplication.TProfilePull.Create(AChannel: TP2PRpcChannel;
+{作用：接收好友资料变更通知。使用位置：资料 RPC 工作线程。
+ 实现方法：通过请求绑定的入口提交轻量通知。写入时间：2026-12-20 22:59。}
+function TFriendProfileService.FriendProfileChanged: Boolean;
+begin
+  Result := Assigned(FNotify) and FNotify();
+end;
+
+{作用：判断两项资料任务是否访问同一代连接。使用位置：资料任务排队和发起。
+ 实现方法：比较好友、调用类型及两端连接代次。写入时间：2026-12-20 22:59。}
+function TP2PApplication.TProfilePeer.SameCall(const AOther: TProfilePeer): Boolean;
+begin
+  Result := (Id = AOther.Id) and (Notify = AOther.Notify) and (RemoteBoot = AOther.RemoteBoot) and
+    (LocalEpoch = AOther.LocalEpoch) and (RemoteEpoch = AOther.RemoteEpoch);
+end;
+
+{作用：建立一次资料 RPC 调用。使用位置：通讯所有者启动调用前。
+ 实现方法：保留目标连接代次及调用类型。写入时间：2026-12-04。}
+constructor TP2PApplication.TProfileCall.Create(AChannel: TP2PRpcChannel;
   const APeer: TProfilePeer);
 begin
   inherited Create(True);
@@ -373,22 +408,28 @@ end;
 
 {作用：在共享通道上向指定好友发出调用。使用位置：类型化代理。
  实现方法：只在独立线程等待协议响应。写入时间：2026-12-04。}
-function TP2PApplication.TProfilePull.Exchange(const ARequest: string): string;
+function TP2PApplication.TProfileCall.Exchange(const ARequest: string): string;
 begin
   Result := FChannel.ExchangeWith(FPeer.Id, ARequest);
 end;
 
-{作用：执行一次资料拉取。使用位置：RPC 调用线程。
- 实现方法：保存完整响应或错误，供通讯所有者处理。写入时间：2026-12-04。}
-procedure TP2PApplication.TProfilePull.Execute;
+{作用：执行一次资料 RPC。使用位置：独立调用线程。
+ 实现方法：按任务类型通知或拉取，保存响应供通讯所有者处理。写入时间：2026-12-04。}
+procedure TP2PApplication.TProfileCall.Execute;
 var
   AClient: TP2PRpcClient;
+  AService: IFriendProfileService;
 begin
   try
     AClient := TP2PRpcClient.Create(Exchange);
     try
-      FText := AClient.CreateProxy<IFriendProfileService>.FriendProfileGet;
+      AService := AClient.CreateProxy<IFriendProfileService>;
+      if FPeer.Notify then
+        FNoticeAccepted := AService.FriendProfileChanged
+      else
+        FText := AService.FriendProfileGet;
     finally
+      AService := nil;
       AClient.Free;
     end;
   except
@@ -442,18 +483,21 @@ var
   AClock: TStopwatch;
   AMonotonic: TFunc<Int64>;
   ALogId: TGUID;
-  ALocalProfile: TFriendProfile;
+  ALocalProfile: TPeerProfile;
   AOldBitrate: Integer;
   AExeHash: string;
-  ADesktop: TDesktopH264Parameters;
-  ADesktopChanges: Integer;
+  AProfile: TPeerProfile;
 begin
   inherited Create;
   FConfigPath := ExpandFileName(AConfigPath);
   FAppVersion := AAppVersion;
-  FSettings := TAppSettings.Create;
-  FSettings.LoadFromFile(FConfigPath, False);
-  AId := FSettings.PeerId;
+  // 兼容客户端和多节点诊断各自使用独立路径，按原有入口创建参数对象。
+  if not SameFileName(NetelSettings.FileName, FConfigPath) then
+  begin
+    FLocalSettings := TAppSettings.Create;
+    FLocalSettings.LoadFromFile(FConfigPath, False);
+  end;
+  AId := Settings.PeerId;
   if AId = '' then
     AId := NewId;
   if not ValidId(AId) then
@@ -462,31 +506,43 @@ begin
   if IsEqualGUID(FLocalId, TGUID.Empty) then
     raise EInOutError.Create('Invalid local PeerId GUID');
   AId := GUIDToString(FLocalId);
-  FStore := TFirebirdStore.Create(FSettings.ResolvedDatabasePath,
-    FSettings.ResolvedFirebirdLibrary);
+  FStartupDatabasePath := Settings.ResolvedDatabasePath;
+  FStartupPort := Settings.Port;
+  FStartupRelayEnabled := Settings.RelayServerEnabled;
+  FStartupPeerListEnabled := Settings.PeerListEnabled;
+  FStore := TFirebirdStore.Create(FStartupDatabasePath, Settings.ResolvedFirebirdLibrary);
   FStoreRef := FStore;
-  if not FSettings.DesktopH264BitrateConfigured then
+  if not Settings.DesktopH264BitrateConfigured then
   begin
     AOldBitrate := StrToIntDef(FStore.ReadState('desktop-bitrate'), 0);
     if (AOldBitrate >= MIN_DESKTOP_H264_BITRATE_KBPS * 1000) and
       (AOldBitrate <= MAX_DESKTOP_H264_BITRATE_KBPS * 1000) then
-      FSettings.DesktopH264BitrateKbps := AOldBitrate div 1000;
+      Settings.DesktopH264BitrateKbps := AOldBitrate div 1000;
   end;
-  FSettings.LoadFromFile(FConfigPath);
-  if FSettings.PeerId = '' then
+  Settings.CompleteFile(FConfigPath);
+  if Settings.PeerId = '' then
+    Settings.SaveCurrentValues(['PeerId=' + AId]);
+  FPeers := TPeerList.Create;
+  FLocalPeer := FPeers.Ensure(AId, Default(TPeerEndpoint), False);
+  AProfile := Settings.Profile;
+  if DecodePeerProfile(AId, FStore.ReadState('L:' + AId), ALocalProfile) then
   begin
-    FSettings.PeerId := AId;
-    TAppSettings.SaveEditedValues(FConfigPath, TFile.ReadAllText(FConfigPath, TEncoding.UTF8),
-      ['PeerId=' + AId], ADesktop, ADesktopChanges);
-  end;
-  if DecodeFriendProfile(AId, FStore.ReadState('L:' + AId), ALocalProfile) then
-  begin
-    FSettings.Name := ALocalProfile.Name;
-    FSettings.Slogan := ALocalProfile.Slogan;
-    FLocalAvatar := ALocalProfile.Encoded;
+    AProfile.Encoded := ALocalProfile.Encoded;
+    if not Settings.ProfileInConfig then
+    begin
+      AProfile.Name := ALocalProfile.Name;
+      AProfile.Slogan := ALocalProfile.Slogan;
+    end;
   end
   else
-    FLocalAvatar := FStore.ReadState(AvatarStateKey);
+  begin
+    AProfile.Encoded := FStore.ReadState('A:' + AId);
+    if not ValidPeerAvatar(AProfile.Encoded) then
+      AProfile.Encoded := '';
+  end;
+  FLocalPeer.UpdateProfile(AProfile, [pfName, pfSlogan, pfAvatar]);
+  Settings.AttachProfilePeer(FLocalPeer);
+  FSettingsAttached := True;
   if AEnableBlog then
   begin
     FBlog := FStore.CreateBlogStore(AId);
@@ -503,7 +559,7 @@ begin
     begin
       Result := AClock.ElapsedMilliseconds;
     end;
-  FStack := TP2PStack.Create(FSettings, AId, AMonotonic);
+  FStack := TP2PStack.Create(FLocalSettings, AId, AMonotonic, FPeers);
   FCachedWanPunches := TQueue<TPunchRequest>.Create;
   FWanRecoveries := TDictionary<TGUID, TPunchRequest>.Create;
   FStack.OnCachedWanTimeout := QueueCachedWanPunch;
@@ -524,14 +580,14 @@ begin
   FRateAt := FRateStart;
   FStack.UdpNode.ReadLinkRateBytes(FRateSent, FRateReceived);
 {$ELSE}
-  if FSettings.ConnectionLogEnabled
+  if Settings.ConnectionLogEnabled
 {$IFDEF RELEASE}
     and (FAppVersion <> '')
 {$ENDIF}
   then
   begin
     FConnectionLog := TStableLogWriter.Create(
-      ConnectionLogPath(FConfigPath, FSettings.Name, AId), True);
+      ConnectionLogPath(FConfigPath, Settings.Name, AId), True);
     FConnectionLog.Start;
 {$IFNDEF RELEASE}
     FStack.OnConnectionLog := LogConnection;
@@ -549,7 +605,7 @@ begin
       end;
       LogConnection(Format(
         'startup local=%s version=%s exe_sha256=%s configured_udp_port=%d udp_port=%d rdp_listen_port=%d',
-        [AId, FAppVersion, AExeHash, FSettings.Port, FStack.UdpNode.BoundPort, FSettings.RdpListenPort]));
+        [AId, FAppVersion, AExeHash, Settings.Port, FStack.UdpNode.BoundPort, Settings.RdpListenPort]));
     end;
   end;
 {$ENDIF}
@@ -560,10 +616,8 @@ begin
   if Assigned(FConnectionLog) then
     FSessionNode.OnSecurityTrace := LogConnection;
 {$IFEND}
-  FChatNode := TChatService.Create(AId, FStoreRef, FSessions);
-  // 持有聊天服务的接口引用后再执行可能抛异常的初始化。
+  FChatNode := TChatService.Create(AId, FStoreRef, FSessions, FPeers);
   FChat := FChatNode;
-  FChatNode.SetLocalProfile(FSettings.Name, FSettings.Slogan, FLocalAvatar, False);
 
   // Shared services and control callbacks used independently of the data pins.
   FChatNode.DataPool := FStack.DataPool;
@@ -577,12 +631,12 @@ begin
   // Outgoing ICommData: chat -> session -> Stable -> connection -> UDP.
   FChatNode.SendOutPin := FSessionNode.SendInPin;
 {$IFNDEF NETEL_RATE_TEST}
-  if FSettings.StableAnomalyLog or FSettings.StableDiagnostics then
+  if Settings.StableAnomalyLog or Settings.StableDiagnostics then
   begin
     CreateGUID(ALogId);
     FAnomalies := TStableAnomalies.Create(ChangeFileExt(ExpandFileName(AConfigPath),
       '.stable-' + GUIDToString(ALogId) + '.log'), AMonotonic,
-      FSettings.StableDiagnostics);
+      Settings.StableDiagnostics);
     FStableNode.OnTrace := FAnomalies.Event;
     FStableNode.OnPeerClosed := FAnomalies.ClosePeer;
   end;
@@ -605,7 +659,7 @@ begin
   if AEnableFiles and (AFileReceiver = nil) then
   begin
     // File transfers share the session pin; their UI is a separate consumer.
-    FFileNode := TFileTransfers.Create(ChangeFileExt(FSettings.ResolvedDatabasePath, '.transfers'),
+    FFileNode := TFileTransfers.Create(ChangeFileExt(FStartupDatabasePath, '.transfers'),
       AOwnerWake, FStore.CreateFileRemovalIndex);
     FFiles := FFileNode;
     FFileInviteLog := TStableLogWriter.Create(ChangeFileExt(FConfigPath, '.FileInvites.log'), True);
@@ -632,25 +686,35 @@ begin
   for APeer in APeers do
     if APeer.IsFriend then
       FChatNode.AllowProfilePeer(GUIDToString(APeer.Id));
-  if AEnablePeerListClient or FSettings.RelayServerEnabled then
+  if AEnablePeerListClient or Settings.RelayServerEnabled then
   begin
-    if FSettings.RelayServerEnabled then
+    if Settings.RelayServerEnabled then
       FStack.UdpNode.EnableOutboundHistory;
     FSuperNodeVerification := TSuperNodeVerification.Create(AId, AEnablePeerListClient,
-      FSettings.RelayServerEnabled, SuperNodePeer, SuperNodePeers, FSessionNode.MatchesRpcProof,
+      Settings.RelayServerEnabled, SuperNodePeer, SuperNodePeers, FSessionNode.MatchesRpcProof,
       ExchangeSuperNode, FSessionNode.SendConnectionCommand, ApplyAutoSuperNode,
       FStack.UdpNode.CanConfirmUncontacted, LogConnection, SignSuperNode, VerifySuperNode);
   end;
-  InstallPeerListService(APeers, AEnablePeerListClient, AEnableProfile);
   if AEnableProfile then
   begin
     FProfileQueue := TQueue<TProfilePeer>.Create;
-    FProfilePulls := TObjectList<TProfilePull>.Create;
+    FProfileCalls := TObjectList<TProfileCall>.Create;
     FProfilePresence := TDictionary<string, string>.Create;
+    FProfileNotices := TThreadedQueue<TProfileNotice>.Create(MAX_PROFILE_NOTICES, 0, 0);
     FSessionNode.OnPeerReady := QueueFriendProfile;
     FChatNode.OnFriendConfirmed := QueueFriendProfile;
+    FLocalPeer.ConfigureProfileNotices(
+      function: TArray<string>
+      begin
+        Result := FChatNode.ProfilePeerIds;
+      end,
+      function(APeerId: string): Boolean
+      begin
+        Result := FSessions.IsOnline(APeerId);
+      end, QueueProfileNotice);
     FChatNode.OnPeerOffline := FriendProfileOffline;
   end;
+  InstallPeerListService(APeers, AEnablePeerListClient, AEnableProfile);
   for APeer in APeers do
   begin
     if IsEqualGUID(APeer.Id, FLocalId) then
@@ -670,8 +734,8 @@ begin
       TrackPeerProbe(APeer.Id, pesWan);
     end;
   end;
-  FDiscoveryBase.IP := FSettings.DiscoveryServerIP;
-  FDiscoveryBase.Port := FSettings.DiscoveryServerPort;
+  FDiscoveryBase.IP := Settings.DiscoveryServerIP;
+  FDiscoveryBase.Port := Settings.DiscoveryServerPort;
 {$IF NOT (DEFINED(NETEL_RATE_TEST) OR DEFINED(RELEASE))}
   FStack.UdpNode.ConfigureHandshakeTrace(FDiscoveryBase,
     Min(High(Word), Integer(FDiscoveryBase.Port) + DISCOVERY_PORT_COUNT - 1), LogConnection);
@@ -759,12 +823,12 @@ begin
     AShareType := TypeInfo(ISharedFilesService);
     AShareFactory := CreateShareService;
   end;
-  if FSettings.PeerListEnabled or Assigned(FLanDirectory) then
+  if FStartupPeerListEnabled or Assigned(FLanDirectory) then
   begin
     FPeerDirectory := TPeerDiscoveryDirectory.Create;
     FStableNode.OnPeerObservation := RenewPeerObservation;
   end;
-  if FSettings.PeerListEnabled then
+  if FStartupPeerListEnabled then
   begin
     FPeerDirectory.Publish(TPeerDiscoveryService.BuildDirectory(APeers, FLocalId));
     ADiscoveryType := TypeInfo(IPeerDiscoveryService);
@@ -773,7 +837,7 @@ begin
        实现方法：共享只读目录。写入时间：2026-11-25 16:00。}
       function: IInterface
       begin
-        Result := TPeerDiscoveryService.Create(FPeerDirectory.Snapshot, FSettings.RelayServerEnabled,
+        Result := TPeerDiscoveryService.Create(FPeerDirectory.Snapshot, FStartupRelayEnabled,
           FPeerDirectory);
       end;
   end;
@@ -798,19 +862,44 @@ begin
   Result := FSessionNode.MatchesRpcProof(APeerId, ARpcProof) and FChatNode.IsProfilePeer(APeerId);
 end;
 
-{作用：创建单次资料读取服务。使用位置：已在线来源的 RPC 请求。
- 实现方法：从聊天节点取已授权的值快照，未确认好友得不到资料。写入时间：2026-12-04。}
+{作用：创建单次好友资料服务。使用位置：已在线来源的 RPC 请求。
+ 实现方法：向确认好友提供快照和通知入队入口。写入时间：2026-12-04。}
 function TP2PApplication.CreateProfileService(const APeerId: string; ARpcProof: UInt64): IInterface;
+var
+  AText: string;
+  ANotify: TFunc<Boolean>;
 begin
-  Result := TFriendProfileService.Create(FChatNode.ReadLocalProfileFor(APeerId));
+  if FChatNode.IsProfilePeer(APeerId) then
+    AText := EncodePeerProfile(FLocalPeer.Profile);
+  if (AText <> '') and Assigned(FProfileNotices) then
+    ANotify :=
+      {作用：将入站通知交给通讯线程。使用位置：RPC 请求执行。
+       实现方法：入队来源好友 ID 和会话凭据。写入时间：2026-12-20 22:59。}
+      function: Boolean
+      var
+        ANotice: TProfileNotice;
+      begin
+        ANotice.PeerId := APeerId;
+        ANotice.RpcProof := ARpcProof;
+        Result := FProfileNotices.PushItem(ANotice) = wrSignaled;
+      end;
+  Result := TFriendProfileService.Create(AText, ANotify);
 end;
 
 {作用：绑定上线事件与资料拉取。使用位置：Session 0 就绪及好友确认。
- 实现方法：只为当前好友连接排一条在途任务。写入时间：2026-12-04。}
+ 实现方法：沿用一次上线周期的拉取去重。写入时间：2026-12-04。}
 procedure TP2PApplication.QueueFriendProfile(const APeerId: string);
+begin
+  QueueProfileCall(APeerId, False, False);
+end;
+
+{作用：安排资料拉取或通知。使用位置：好友上线、保存本机资料及收到变更通知。
+ 实现方法：核对好友及连接代次，并合并尚未开始的同类任务。
+ 写入时间：2026-12-20 22:59。}
+procedure TP2PApplication.QueueProfileCall(const APeerId: string; ANotify, ARefresh: Boolean);
 var
   APeer, APending: TProfilePeer;
-  APull: TProfilePull;
+  ACall: TProfileCall;
   AConnection: IStableConnection;
   ADispatchedBoot: string;
   AStalePull: Boolean;
@@ -829,25 +918,36 @@ begin
   APeer.LocalEpoch := AConnection.InboundId;
   APeer.RemoteEpoch := AConnection.OutboundId;
   APeer.RemoteBoot := AConnection.RemoteBoot;
+  APeer.Notify := ANotify;
   if (APeer.LocalEpoch = 0) or (APeer.RemoteEpoch = 0) or (APeer.RemoteBoot = '') then
     Exit;
   for APending in FProfileQueue do
-    if (APending.Id = APeer.Id) and (APending.LocalEpoch = APeer.LocalEpoch) and
-      (APending.RemoteEpoch = APeer.RemoteEpoch) then
+    if APending.SameCall(APeer) then
       Exit;
-  AStalePull := False;
-  for APull in FProfilePulls do
+  if not ANotify and not ARefresh then
   begin
-    if (APull.FPeer.Id <> APeer.Id) or (APull.FPeer.RemoteBoot <> APeer.RemoteBoot) then
-      Continue;
-    if (APull.FPeer.LocalEpoch = APeer.LocalEpoch) and (APull.FPeer.RemoteEpoch = APeer.RemoteEpoch) then
+    AStalePull := False;
+    for ACall in FProfileCalls do
+    begin
+      if ACall.FPeer.Notify or (ACall.FPeer.Id <> APeer.Id) or
+        (ACall.FPeer.RemoteBoot <> APeer.RemoteBoot) then
+        Continue;
+      if ACall.FPeer.SameCall(APeer) then
+        Exit;
+      AStalePull := True;
+    end;
+    if FProfilePresence.TryGetValue(APeer.Id, ADispatchedBoot) and
+      (ADispatchedBoot = APeer.RemoteBoot) and not AStalePull then
       Exit;
-    AStalePull := True;
   end;
-  if FProfilePresence.TryGetValue(APeer.Id, ADispatchedBoot) and
-    (ADispatchedBoot = APeer.RemoteBoot) and not AStalePull then
-    Exit;
   FProfileQueue.Enqueue(APeer);
+end;
+
+{作用：接入业务对象发起的资料变更事件。使用位置：通讯所有者线程。
+ 实现方法：提交当前好友连接上的 RPC 通知任务。写入时间：2026-12-20。}
+procedure TP2PApplication.QueueProfileNotice(const APeerId: string);
+begin
+  QueueProfileCall(APeerId, True, False);
 end;
 
 {作用：结束好友的本轮在线周期。使用位置：联系人由在线转为离线。
@@ -868,50 +968,86 @@ begin
     (APeer.LocalEpoch = ALocal) and (APeer.RemoteEpoch = ARemote);
 end;
 
-{作用：回收资料调用和启动排队任务。使用位置：通讯所有者循环。
- 实现方法：只写入当前代次的响应，并限制同时等待的调用数。写入时间：2026-12-04。}
+{作用：处理好友资料通知及调用结果。使用位置：通讯所有者循环。
+ 实现方法：先消费入站通知，再回收响应并启动待处理任务。同一连接的同类调用顺序执行。
+ 写入时间：2026-12-04。}
 procedure TP2PApplication.PumpFriendProfiles;
 var
-  AIndex: Integer;
+  AIndex, APendingCount: Integer;
   APeer: TProfilePeer;
-  APull: TProfilePull;
+  ACall: TProfileCall;
+  ANotice: TProfileNotice;
+  AInFlight: Boolean;
 begin
   if not Assigned(FProfileQueue) then
     Exit;
-  for AIndex := FProfilePulls.Count - 1 downto 0 do
+  for AIndex := 1 to PROFILE_NOTICE_BATCH do
   begin
-    APull := FProfilePulls[AIndex];
-    if not APull.Finished then
+    if FProfileNotices.PopItem(ANotice) <> wrSignaled then
+      Break;
+    if (ANotice.RpcProof = 0) or FSessionNode.MatchesRpcProof(ANotice.PeerId, ANotice.RpcProof) then
+      QueueProfileCall(ANotice.PeerId, False, True);
+  end;
+  for AIndex := FProfileCalls.Count - 1 downto 0 do
+  begin
+    ACall := FProfileCalls[AIndex];
+    if not ACall.Finished then
       Continue;
     try
-      if IsCurrentProfilePeer(APull.FPeer) then
-        try
-          if APull.FError <> '' then
-            LogConnection('profile.pull_failed peer=' + APull.FPeer.Id + ' ' + APull.FError)
-          else if APull.FText = '' then
-            LogConnection('profile.pull_rejected peer=' + APull.FPeer.Id + ' reason=no_profile_returned')
-          else if FChatNode.ReceiveProfile(APull.FPeer.Id, APull.FText) then
-            LogConnection('profile.pull_ok peer=' + APull.FPeer.Id)
-          else
-            LogConnection('profile.pull_rejected peer=' + APull.FPeer.Id + ' reason=invalid_profile');
-        except
-          on AError: Exception do
-            LogConnection('profile.store_failed peer=' + APull.FPeer.Id + ' ' + AError.Message);
-        end;
+      if not IsCurrentProfilePeer(ACall.FPeer) then
+        Continue;
+      if ACall.FPeer.Notify then
+      begin
+        if ACall.FNoticeAccepted then
+          LogConnection('profile.notify_ok peer=' + ACall.FPeer.Id)
+        else
+          LogConnection('profile.notify_failed peer=' + ACall.FPeer.Id + ' ' + ACall.FError);
+        Continue;
+      end;
+      try
+        if ACall.FError <> '' then
+          LogConnection('profile.pull_failed peer=' + ACall.FPeer.Id + ' ' + ACall.FError)
+        else if ACall.FText = '' then
+          LogConnection('profile.pull_rejected peer=' + ACall.FPeer.Id + ' reason=no_profile_returned')
+        else if FChatNode.ReceiveProfile(ACall.FPeer.Id, ACall.FText) then
+          LogConnection('profile.pull_ok peer=' + ACall.FPeer.Id)
+        else
+          LogConnection('profile.pull_rejected peer=' + ACall.FPeer.Id + ' reason=invalid_profile');
+      except
+        on AError: Exception do
+          LogConnection('profile.store_failed peer=' + ACall.FPeer.Id + ' ' + AError.Message);
+      end;
     finally
-      FProfilePulls.Delete(AIndex);
+      FProfileCalls.Delete(AIndex);
     end;
   end;
-  while (FProfilePulls.Count < MAX_PROFILE_PULLS) and (FProfileQueue.Count > 0) do
+  APendingCount := FProfileQueue.Count;
+  while (FProfileCalls.Count < MAX_PROFILE_CALLS) and (APendingCount > 0) do
   begin
+    Dec(APendingCount);
     APeer := FProfileQueue.Dequeue;
     if not IsCurrentProfilePeer(APeer) then
       Continue;
-    APull := TProfilePull.Create(FPeerListRpc, APeer);
-    FProfilePulls.Add(APull);
-    FProfilePresence.AddOrSetValue(APeer.Id, APeer.RemoteBoot);
-    LogConnection('profile.pull_start peer=' + APeer.Id);
-    APull.Start;
+    AInFlight := False;
+    for ACall in FProfileCalls do
+      if ACall.FPeer.SameCall(APeer) then
+      begin
+        AInFlight := True;
+        Break;
+      end;
+    if AInFlight then
+    begin
+      FProfileQueue.Enqueue(APeer);
+      Continue;
+    end;
+    ACall := TProfileCall.Create(FPeerListRpc, APeer);
+    FProfileCalls.Add(ACall);
+    if not APeer.Notify then
+    begin
+      FProfilePresence.AddOrSetValue(APeer.Id, APeer.RemoteBoot);
+      LogConnection('profile.pull_start peer=' + APeer.Id);
+    end;
+    ACall.Start;
   end;
 end;
 
@@ -1267,125 +1403,113 @@ end;
 function TP2PApplication.WorkingParameters: TWorkingParameters;
 begin
   Result.AppVersion := FAppVersion;
-  Result.ConfiguredPort := FSettings.Port;
-  Result.RdpListenPort := RdpListenPort;
+  Result.ConfiguredPort := FStartupPort;
+  Result.RdpListenPort := Settings.RdpListenPort;
   Result.BoundPort := FStack.UdpNode.BoundPort;
   Result.DiscoveryConnected := FDiscoveryActual.Port <> 0;
-  Result.RelayServerEnabled := FSettings.RelayServerEnabled;
+  Result.RelayServerEnabled := FStartupRelayEnabled;
   Result.DirectoryServiceEnabled := Assigned(FPeerDirectory);
-end;
-
-{作用：读取当前 H.264 参数。使用位置：桌面服务提交编码时。
- 实现方法：从通讯线程拥有的参数对象取得同一组设置。写入时间：2026-12-10 13:27。}
-function TP2PApplication.DesktopH264Parameters: TDesktopH264Parameters;
-begin
-  Result := FSettings.DesktopH264;
-end;
-
-{作用：读取本次启动配置的 RDP TCP 监听端口。使用位置：发起端建立本机桥接。
- 实现方法：从通讯线程拥有的参数对象读取已校验的值。写入时间：2026-12-10 21:55。}
-function TP2PApplication.RdpListenPort: Word;
-begin
-  Result := FSettings.RdpListenPort;
-end;
-
-{作用：取得 NetelV 对接参数。使用位置：Netel 通讯线程创建 VPN 转发器。
- 实现方法：从已加载的本机设置中复制当前值。写入时间：2026-12-11 03:05。}
-function TP2PApplication.NetelVpnParameters: TNetelVpnParameters;
-begin
-  Result := FSettings.NetelVpn;
 end;
 
 {作用：记录本次运行的程序版本和 UDP 端口。使用位置：Netel 通讯线程启动和正常退出。
  实现方法：读取磁盘上最新的配置，仅合并运行记录并沿用原子替换。写入时间：2026-12-10 21:55。}
 procedure TP2PApplication.SaveRuntimeParameters;
-var
-  AOriginalText: string;
-  ADesktop: TDesktopH264Parameters;
-  ADesktopChanges: Integer;
 begin
   if FAppVersion = '' then
     Exit;
   try
-    AOriginalText := TFile.ReadAllText(FConfigPath, TEncoding.UTF8);
-    TAppSettings.SaveEditedValues(FConfigPath, AOriginalText,
-      [NETEL_VERSION_KEY + '=' + FAppVersion,
-       ACTUAL_UDP_PORT_KEY + '=' + IntToStr(FStack.UdpNode.BoundPort)], ADesktop, ADesktopChanges);
+    Settings.SaveCurrentValues([NETEL_VERSION_KEY + '=' + FAppVersion,
+      ACTUAL_UDP_PORT_KEY + '=' + IntToStr(FStack.UdpNode.BoundPort)]);
   except
     on AError: Exception do
       LogConnection('runtime_config_write_failed ' + AError.Message);
   end;
 end;
 
-{作用：持久化参数页编辑并应用支持热更新的参数。使用位置：通讯线程处理保存命令。
- 实现方法：配置写盘成功后，按编辑更新当前参数对象。写入时间：2026-12-10 13:27。}
-function TP2PApplication.SaveProgramParameters(const AOriginalText: string;
-  const AChanges: TArray<string>; out AH264Changes: Integer): string;
-var
-  ADesktop: TDesktopH264Parameters;
+{作用：取得本机 Peer 的一次资料快照。使用位置：通讯 Worker 和应用读取入口。
+ 实现方法：通过 Peer 接口读取整组资料。写入时间：2026-12-20。}
+function TP2PApplication.LocalProfile: TPeerProfile;
 begin
-  Result := TAppSettings.SaveEditedValues(FConfigPath, AOriginalText, AChanges, ADesktop, AH264Changes);
-  if AH264Changes > 0 then
-  begin
-    FSettings.DesktopH264BitrateKbps := ADesktop.BitrateKbps;
-    FSettings.DesktopH264RateMode := ADesktop.RateMode;
-    FSettings.DesktopH264Quality := ADesktop.Quality;
-  end;
+  Result := FLocalPeer.Profile;
+end;
+
+{作用：取得应用实际使用的配置。使用位置：配置读取及独立多节点诊断。
+ 实现方法：独立实例使用自己的配置，Netel 正常运行直接使用共享对象。
+ 写入时间：2026-12-20 20:43。}
+function TP2PApplication.GetSettings: TAppSettings;
+begin
+  Result := FLocalSettings;
+  if not Assigned(Result) then
+    Result := NetelSettings;
 end;
 
 {作用：提供配置中的本机用户名。使用位置：通讯视图快照。
- 实现方法：读取应用已加载的 Name。写入时间：2026-11-29 00:00。}
+ 实现方法：读取本机 Peer 的 Name。写入时间：2026-12-20。}
 function TP2PApplication.LocalName: string;
 begin
-  Result := FSettings.Name;
+  Result := FLocalPeer.Profile.Name;
 end;
 
 {作用：提供当前个性签名。使用位置：个人资料页面快照。
  实现方法：读取已提交的运行时值。写入时间：2026-12-04。}
 function TP2PApplication.LocalSlogan: string;
 begin
-  Result := FSettings.Slogan;
+  Result := FLocalPeer.Profile.Slogan;
 end;
 
-{作用：定位本机头像资料块。使用位置：启动读取和更换头像。
- 实现方法：使用与身份相同的 GUID 命名规则，独立于密钥记录。写入时间：2026-12-04 22:00。}
-function TP2PApplication.AvatarStateKey: string;
+{作用：取得已提交的本机头像。使用位置：通讯视图快照。
+ 实现方法：读取本机资料所属对象发布的头像。写入时间：2026-12-20。}
+function TP2PApplication.GetLocalAvatar: string;
 begin
-  Result := 'A:' + GUIDToString(FLocalId);
+  Result := FLocalPeer.Profile.Encoded;
+end;
+
+{作用：写入本机资料块。使用位置：Peer 提交头像和旧版资料时。
+ 实现方法：保留数据库键和 JSON 格式。写入时间：2026-12-20。}
+procedure TP2PApplication.PersistLocalProfile(AProfile: TPeerProfile);
+begin
+  FStore.WriteState('L:' + AProfile.PeerId, EncodePeerProfile(AProfile));
 end;
 
 {作用：保存本机用户头像。使用位置：通讯所有者线程。
  实现方法：写入资料块成功后才替换用于界面快照的头像。写入时间：2026-12-04 22:00。}
 procedure TP2PApplication.SaveLocalAvatar(const AEncoded: string);
-const
-  MAX_AVATAR_TEXT = 65536;
+var
+  AProfile: TPeerProfile;
 begin
-  if (AEncoded = '') or (Length(AEncoded) > MAX_AVATAR_TEXT) then
+  if (AEncoded = '') or not ValidPeerAvatar(AEncoded) then
     raise EArgumentException.Create('头像数据无效或超出大小限制');
-  FChatNode.SetLocalProfile(FSettings.Name, FSettings.Slogan, AEncoded, True);
-  FLocalAvatar := AEncoded;
+  AProfile.Encoded := AEncoded;
+  FLocalPeer.UpdateProfile(AProfile, [pfAvatar], PersistLocalProfile);
 end;
 
-{作用：提交本机名字及签名。使用位置：Worker 处理个人资料保存。
- 实现方法：写库后更新运行时值，沿用已保存的头像。写入时间：2026-12-04。}
+{作用：提交本机名字及签名。使用位置：兼容客户端及诊断的独立应用实例。
+ 实现方法：沿用该实例的资料持久化方式，随后刷新聊天快照。写入时间：2026-12-04。}
 procedure TP2PApplication.SaveLocalProfile(const AName, ASlogan: string);
 var
-  ANewName, ANewSlogan: string;
+  AProfile: TPeerProfile;
+  ASnapshot: TSettingsSnapshot;
 begin
-  ANewName := Trim(AName);
-  ANewSlogan := Trim(ASlogan);
-  if (ANewName = '') or (TEncoding.UTF8.GetByteCount(ANewName) > FRIEND_PROFILE_NAME_MAX_BYTES) then
+  AProfile.Name := Trim(AName);
+  AProfile.Slogan := Trim(ASlogan);
+  if (AProfile.Name = '') or
+    (TEncoding.UTF8.GetByteCount(AProfile.Name) > FRIEND_PROFILE_NAME_MAX_BYTES) then
     raise EArgumentException.Create('名字不能为空，最多为 120 个 UTF-8 字节');
-  if TEncoding.UTF8.GetByteCount(ANewSlogan) > FRIEND_PROFILE_SLOGAN_MAX_BYTES then
+  if TEncoding.UTF8.GetByteCount(AProfile.Slogan) > FRIEND_PROFILE_SLOGAN_MAX_BYTES then
     raise EArgumentException.Create('个性签名最多为 240 个 UTF-8 字节');
-  FChatNode.SetLocalProfile(ANewName, ANewSlogan, FLocalAvatar, True);
-  FSettings.Name := ANewName;
-  FSettings.Slogan := ANewSlogan;
+  if not Assigned(FLocalSettings) or Settings.ProfileInConfig then
+  begin
+    ASnapshot := Settings.EditSnapshot;
+    Settings.SaveEdits(ASnapshot,
+      ['Name=' + AProfile.Name, 'Slogan=' + AProfile.Slogan]);
+    Exit;
+  end;
+  FLocalPeer.UpdateProfile(AProfile, [pfName, pfSlogan], PersistLocalProfile);
 end;
 
 {作用：提供好友头像列表。使用位置：Worker 快照发布。
  实现方法：返回通讯所有者的只读头像数组。写入时间：2026-12-04 22:00。}
-function TP2PApplication.FriendProfiles: TArray<TFriendProfile>;
+function TP2PApplication.FriendProfiles: TArray<TPeerProfile>;
 begin
   Result := FChatNode.FriendProfiles;
 end;
@@ -1588,13 +1712,6 @@ begin
   Result := True;
 end;
 
-{作用：取得配置中的聊天气泡配色名称。使用位置：通讯视图快照。
- 实现方法：复制已加载的两个配色名称。写入时间：2026-12-01 10:53。}
-function TP2PApplication.ChatBubbleVariants: TChatBubbleVariants;
-begin
-  Result := FSettings.ChatBubbleVariants;
-end;
-
 const
   NETEL_UI_STATE_KEY = 'Netel.UiState';
 
@@ -1618,7 +1735,7 @@ begin
       try
         try
           ALegacy.LoadFromFile(ALegacyConfig, False);
-          if SameFileName(ALegacy.ResolvedDatabasePath, FSettings.ResolvedDatabasePath) then
+          if SameFileName(ALegacy.ResolvedDatabasePath, FStartupDatabasePath) then
             APath := ALegacyConfig + '.ui.ini';
         except
           on AError: Exception do
@@ -2760,6 +2877,7 @@ begin
     FSuperNodeVerification.Pump(GetTickCount64);
   UpdateLanDirectory(GetTickCount64);
   UpdatePermittedRelays;
+  FLocalPeer.PumpProfileNotices;
   PumpFriendProfiles;
   PumpSharedFiles;
   if Assigned(FBlogServices) then
@@ -3457,7 +3575,7 @@ end;
  写入时间：2026-11-25 16:30。}
 procedure TP2PApplication.RefreshPeerList;
 begin
-  if FSettings.PeerListEnabled and Assigned(FPeerDirectory) then
+  if FStartupPeerListEnabled and Assigned(FPeerDirectory) then
     FPeerDirectory.Publish(TPeerDiscoveryService.BuildDirectory(FStore.ReadPeers, FLocalId));
 end;
 
@@ -3546,10 +3664,14 @@ destructor TP2PApplication.Destroy;
 begin
   if Assigned(FPeerListRpc) then
     FPeerListRpc.Stop;
+  if Assigned(FLocalPeer) then
+    FLocalPeer.ConfigureProfileNotices(nil, nil, nil);
+  if FSettingsAttached then
+    Settings.AttachProfilePeer(nil);
   if Assigned(FChatNode) then
     FChatNode.OnPeerOffline := nil;
   FProfilePresence.Free;
-  FProfilePulls.Free;
+  FProfileCalls.Free;
   FProfileQueue.Free;
   FQueryThread.Free;
   FRelayObservationThread.Free;
@@ -3560,6 +3682,7 @@ begin
     FBlogServices.Stop;
   if Assigned(FPeerListRpc) then
     FPeerListRpc.WaitForServerStop;
+  FProfileNotices.Free;
   // 验证器析构还要等待使用 FPeerListRpc 的出站验证线程退出。
   FreeAndNil(FSuperNodeVerification);
   FStartupDetection.Free;
@@ -3631,13 +3754,15 @@ begin
   FRateLines.Free;
 {$ENDIF}
   FIdentity.Free;
-  FSettings.Free;
+  FLocalSettings.Free;
   FStoreRef := nil;
   FAnomalies.Free;
   FFiles := nil;
   FChat := nil;
   FSessions := nil;
   FNetwork := nil;
+  FLocalPeer := nil;
+  FPeers.Free;
   inherited Destroy;
 end;
 
