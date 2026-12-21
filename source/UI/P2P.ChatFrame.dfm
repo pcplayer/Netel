@@ -54,6 +54,29 @@
       OnClick = ToggleConnection
     end
   end
+  object SecurityStrip: TPanel
+    Top = 32
+    Height = 32
+    Align = alTop
+    BevelOuter = bvNone
+    Visible = False
+    object SecurityButton: TDaisyButton
+      Align = alLeft
+      Width = 158
+      Caption = ''
+      Action = SecurityAction
+      ContentPadding = 6
+      ShowHint = True
+      Variant = dvNeutral
+    end
+    object SecurityCounts: TLabel
+      Align = alClient
+      AutoSize = False
+      EllipsisPosition = epEndEllipsis
+      Layout = tlCenter
+      ShowHint = True
+    end
+  end
   object ChatPanel: TPanel
     Top = 32
     Align = alClient
@@ -174,6 +197,26 @@
         Width = 88
       end>
   end
+  object SecurityDetails: TDaisyTextArea
+    Left = 0
+    Top = 64
+    Width = 420
+    Height = 256
+    Visible = False
+    ReadOnly = True
+  end
+  object SecurityToast: TDaisyToast
+    Left = 0
+    Top = 64
+    Width = 610
+    Height = 112
+    Anchors = [akLeft, akTop, akRight]
+    VerticalPlacement = tvTop
+    MaxMessages = 1
+    Visible = False
+  end
+  object SecurityEvents: TApplicationEvents
+  end
   object ImageDialog: TOpenDialog
     Filter = 'JPEG, PNG|*.jpg;*.jpeg;*.png'
     Options = [ofHideReadOnly, ofFileMustExist, ofEnableSizing]
@@ -184,6 +227,11 @@
     OnTimer = VoicePoll
   end
   object ButtonActions: TActionList
+    object SecurityAction: TAction
+      Caption = #21152#23494#29366#24577
+      Hint = #26597#30475#32676#32842#21152#23494#35814#24773
+      OnExecute = ToggleSecurity
+    end
     object VoiceAction: TAction
       Caption = #25353#20303#35828#35805
       Hint = #25353#20303#24038#38190#24405#38899#65292#22312#25353#38062#20869#26494#24320#21457#36865

@@ -3,7 +3,7 @@
 interface
 
 uses
-  System.SysUtils, P2P.Connection.Intf, P2P.Storage.Intf, P2P.Board.Data, mormot.core.base;
+  System.SysUtils, P2P.Connection.Intf, P2P.Storage.Intf, P2P.Board.Data, P2P.GroupSecurity, mormot.core.base;
 
 type
   TChatInfo = record
@@ -17,6 +17,8 @@ type
     Members: TArray<string>;
     Recipients: TArray<string>;
     LastMessage: TChatMessage;
+    LastIncomingSequence: Int64;
+    GroupSecurity: TGroupSummary;
   end;
 
   TFriendRequest = record

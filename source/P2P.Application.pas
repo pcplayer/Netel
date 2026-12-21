@@ -617,6 +617,7 @@ begin
     FSessionNode.OnSecurityTrace := LogConnection;
 {$IFEND}
   FChatNode := TChatService.Create(AId, FStoreRef, FSessions, FPeers);
+  FChatNode.OnReadGroupLink := FSessionNode.ReadGroupLink;
   FChat := FChatNode;
 
   // Shared services and control callbacks used independently of the data pins.

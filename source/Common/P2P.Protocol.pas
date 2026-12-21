@@ -50,7 +50,8 @@ type
     FriendAvatarCommand = 9,
     FriendProfileCommand = 10,
     EchoRequestCommand = 11,
-    EchoReplyCommand = 12
+    EchoReplyCommand = 12,
+    GroupSecurityCommand = 13
   );
 
   TSessionEchoHeader = packed record

@@ -29,6 +29,9 @@ type
 
 implementation
 
+uses
+  System.SysUtils, System.Generics.Collections, System.Generics.Defaults;
+
 {$R *.dfm}
 
 {作用：刷新列表。使用位置：主窗口输入 PIN。
@@ -37,28 +40,27 @@ procedure TNetelChatList.Receive(const AData: ICommData);
 var
   AUpdate: TSidebarPinData;
   AOrdered: TArray<TSidebarRow>;
-  ARow: TSidebarRow;
-  AIndex: Integer;
-  APinned, AAtTop: Boolean;
 begin
   if not (AData is TSidebarPinData) then
     Exit;
   AUpdate := AData as TSidebarPinData;
   if AUpdate.Kind <> spLists then
     Exit;
-  SetLength(AOrdered, Length(AUpdate.Chats));
-  AIndex := 0;
-  for APinned := True downto False do
-    for ARow in AUpdate.Chats do
-      if ARow.Pinned = APinned then
-      begin
-        AOrdered[AIndex] := ARow;
-        Inc(AIndex);
-      end;
-  AAtTop := Rows.TopIndex <= 0;
+  AOrdered := Copy(AUpdate.Chats);
+  TArray.Sort<TSidebarRow>(AOrdered, TComparer<TSidebarRow>.Construct(
+    {作用：确定聊天显示次序。使用位置：列表快照排序。
+     实现方法：先置顶再按本机收信序号倒序，无收信按 ID 固定顺序。写入时间：2026-12-21 23:08。}
+    function(const ALeft, ARight: TSidebarRow): Integer
+    begin
+      if ALeft.Pinned <> ARight.Pinned then
+        Exit(Ord(ARight.Pinned) - Ord(ALeft.Pinned));
+      if ALeft.LastIncomingSequence > ARight.LastIncomingSequence then
+        Exit(-1);
+      if ALeft.LastIncomingSequence < ARight.LastIncomingSequence then
+        Exit(1);
+      Result := CompareStr(ALeft.Id, ARight.Id);
+    end));
   Rows.SetRows(AOrdered, AUpdate.ChatId);
-  if AAtTop and (Rows.Count > 0) then
-    Rows.TopIndex := 0;
 end;
 
 {作用：发布当前条目。使用位置：列表选择事件。

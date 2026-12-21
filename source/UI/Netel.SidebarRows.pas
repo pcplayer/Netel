@@ -16,13 +16,22 @@ type
       Category: TContactCategory;
       Data: TSidebarRow;
       Group: Char;
-      HasHeading: Boolean;
+      HasHeading, Visible: Boolean;
     end;
   private
-    FRows: TArray<TDisplayRow>;
+    FRows, FPendingRows: TArray<TDisplayRow>;
+    FSelectedId, FPendingId: string;
+    FPending: Boolean;
     FUpdating, FGrouped: Boolean;
     FHotId: string;
     FOnResolveAvatar: TSidebarAvatarEvent;
+    function PrepareRows(const ARows: TArray<TSidebarRow>): TArray<TDisplayRow>;
+    function IndexById(const ARows: TArray<TDisplayRow>; const AId: string): Integer;
+    procedure InvalidateRow(AIndex: Integer);
+    procedure UpdateRow(AIndex: Integer; const ARow: TDisplayRow);
+    procedure SyncStructure(const ARows: TArray<TDisplayRow>);
+    procedure ApplyRows(const ARows: TArray<TDisplayRow>; const ASelectedId: string;
+      AFinishClick: Boolean);
     function Px(AValue: Integer): Integer;
     function RowHeight: Integer;
     function IsGroupHeading(const APoint: TPoint): Boolean;
@@ -32,6 +41,7 @@ type
     procedure WMLButtonDblClk(var AMessage: TWMLButtonDblClk); message WM_LBUTTONDBLCLK;
     procedure CMMouseLeave(var AMessage: TMessage); message CM_MOUSELEAVE;
   protected
+    procedure WndProc(var AMessage: TMessage); override;
     procedure ChangeScale(AM, AD: Integer; AIsDpiChange: Boolean); override;
     procedure MeasureItem(AIndex: Integer; var AHeight: Integer); override;
     procedure DrawItem(AIndex: Integer; ARect: TRect; AState: TOwnerDrawState); override;
@@ -50,10 +60,11 @@ type
 implementation
 
 uses
-  Winapi.Windows, System.SysUtils, System.Math, System.Character, System.Generics.Collections,
+  Winapi.Windows, System.SysUtils, System.StrUtils, System.Math, System.Character, System.Generics.Collections,
   System.Generics.Defaults;
 
 const
+  WM_APPLY_SIDEBAR = WM_APP + 282;
   CONTACT_HEIGHT = 56;
   CHAT_HEIGHT = 70;
   HEADING_HEIGHT = 28;
@@ -171,38 +182,33 @@ begin
   end;
 end;
 
-{作用：刷新列表。使用位置：主窗口输入 PIN。
- 实现方法：按联系人类别及名称分组，按业务标识还原选中与首个可见条目。
- 写入时间：2026-12-04 16:00。}
-procedure TNetelSidebarRows.SetRows(const ARows: TArray<TSidebarRow>; const ASelectedId: string);
+{作用：准备显示顺序和分组。使用位置：接收主窗体快照。
+ 实现方法：聊天沿用传入顺序，联系人按类别、首字母、名称和 GUID 排序。写入时间：2026-12-04 16:00。}
+function TNetelSidebarRows.PrepareRows(const ARows: TArray<TSidebarRow>): TArray<TDisplayRow>;
 var
-  AIndex, ATop, ASelection: Integer;
-  ATopId: string;
-  APreviousGroup: Char;
-  APreviousCategory: TContactCategory;
+  AIndex: Integer;
 begin
-  ATop := TopIndex;
-  if (ATop >= 0) and (ATop < Length(FRows)) then
-    ATopId := FRows[ATop].Data.Id;
-  SetLength(FRows, Length(ARows));
-  for AIndex := 0 to High(FRows) do
+  SetLength(Result, Length(ARows));
+  for AIndex := 0 to High(Result) do
   begin
-    FRows[AIndex].Data := ARows[AIndex];
-    if FRows[AIndex].Data.SortCaption = '' then
-      FRows[AIndex].Data.SortCaption := ARows[AIndex].Caption;
+    Result[AIndex].Visible := True;
+    Result[AIndex].Data := ARows[AIndex];
+    if Result[AIndex].Data.SortCaption = '' then
+      Result[AIndex].Data.SortCaption := ARows[AIndex].Caption;
     if FGrouped then
     begin
-      FRows[AIndex].Group := ContactGroup(Trim(FRows[AIndex].Data.SortCaption));
+      Result[AIndex].Group := ContactGroup(Trim(Result[AIndex].Data.SortCaption));
       if not ARows[AIndex].IsFriend then
-        FRows[AIndex].Category := ccOnlinePeer
+        Result[AIndex].Category := ccOnlinePeer
       else if ARows[AIndex].PeerAuthenticated then
-        FRows[AIndex].Category := ccAuthenticatedFriend
+        Result[AIndex].Category := ccAuthenticatedFriend
       else
-        FRows[AIndex].Category := ccFriend;
+        Result[AIndex].Category := ccFriend;
     end;
   end;
-  if FGrouped then
-    TArray.Sort<TDisplayRow>(FRows, TComparer<TDisplayRow>.Construct(
+  if not FGrouped then
+    Exit;
+  TArray.Sort<TDisplayRow>(Result, TComparer<TDisplayRow>.Construct(
     {作用：比较两个联系人。使用位置：列表快照排序。
      实现方法：先比较联系人类别和字母分组，随后比较排序名称与 GUID。写入时间：2026-12-05 00:19。}
     function(const ALeft, ARight: TDisplayRow): Integer
@@ -220,33 +226,246 @@ begin
       if Result = 0 then
         Result := CompareText(ALeft.Data.Id, ARight.Data.Id);
     end));
-  ASelection := -1;
-  APreviousGroup := #0;
-  APreviousCategory := ccOnlinePeer;
-  FUpdating := True;
-  Items.BeginUpdate;
+  for AIndex := 0 to High(Result) do
+    Result[AIndex].HasHeading := (AIndex = 0) or
+      (Result[AIndex].Group <> Result[AIndex - 1].Group) or
+      (Result[AIndex].Category <> Result[AIndex - 1].Category);
+end;
+
+{作用：按业务标识定位。使用位置：选择和滚动恢复。
+ 实现方法：跳过隐藏行，未命中返回 -1。写入时间：2026-12-21 23:09。}
+function TNetelSidebarRows.IndexById(const ARows: TArray<TDisplayRow>; const AId: string): Integer;
+var
+  AIndex: Integer;
+begin
+  if AId <> '' then
+    for AIndex := 0 to High(ARows) do
+      if ARows[AIndex].Visible and (ARows[AIndex].Data.Id = AId) then
+        Exit(AIndex);
+  Result := -1;
+end;
+
+{作用：局部重画。使用位置：内容、悬停或顺序发生变化。
+ 实现方法：仅标记可见范围内的目标矩形，背景由 DrawItem 填充。写入时间：2026-12-21 23:09。}
+procedure TNetelSidebarRows.InvalidateRow(AIndex: Integer);
+var
+  ARect: TRect;
+begin
+  if (AIndex < 0) or (AIndex >= Count) then
+    Exit;
+  ARect := ItemRect(AIndex);
+  if (ARect.Bottom > 0) and (ARect.Top < ClientHeight) then
+    InvalidateRect(Handle, @ARect, False);
+end;
+
+{作用：更新一个显示位置。使用位置：接收增量及重排。
+ 实现方法：比较自绘字段，仅分组标题出现或消失时修改原生行高。写入时间：2026-12-21 23:09。}
+procedure TNetelSidebarRows.UpdateRow(AIndex: Integer; const ARow: TDisplayRow);
+var
+  AOld: TDisplayRow;
+  AHeight: Integer;
+begin
+  AOld := FRows[AIndex];
+  if (AOld.Data.Id = ARow.Data.Id) and (AOld.Data.Caption = ARow.Data.Caption) and
+    (AOld.Data.Subtitle = ARow.Data.Subtitle) and (AOld.Data.TimeText = ARow.Data.TimeText) and
+    (AOld.Data.AvatarId = ARow.Data.AvatarId) and (AOld.Data.HasAvatar = ARow.Data.HasAvatar) and
+    (AOld.Data.AvatarContent = ARow.Data.AvatarContent) and
+    (AOld.Data.Pinned = ARow.Data.Pinned) and (AOld.Data.IsFriend = ARow.Data.IsFriend) and
+    (AOld.Data.PeerAuthenticated = ARow.Data.PeerAuthenticated) and
+    (AOld.Category = ARow.Category) and
+    (AOld.Group = ARow.Group) and (AOld.HasHeading = ARow.HasHeading) then
+  begin
+    if AOld.Data.LastIncomingSequence <> ARow.Data.LastIncomingSequence then
+      FRows[AIndex].Data.LastIncomingSequence := ARow.Data.LastIncomingSequence;
+    if AOld.Data.SortCaption <> ARow.Data.SortCaption then
+      FRows[AIndex].Data.SortCaption := ARow.Data.SortCaption;
+    Exit;
+  end;
+  FRows[AIndex] := ARow;
+  if AOld.HasHeading <> ARow.HasHeading then
+  begin
+    MeasureItem(AIndex, AHeight);
+    Perform(LB_SETITEMHEIGHT, AIndex, AHeight);
+  end;
+  InvalidateRow(AIndex);
+end;
+
+{作用：同步确实增减的条目。使用位置：列表结构变化。
+ 实现方法：按 ID 先隐藏并删除缺失项，再插入新项，重排复用已有自绘位置。写入时间：2026-12-21 23:09。}
+procedure TNetelSidebarRows.SyncStructure(const ARows: TArray<TDisplayRow>);
+var
+  AIds: TDictionary<string, Boolean>;
+  AIndex: Integer;
+begin
+  AIds := TDictionary<string, Boolean>.Create;
   try
-    Clear;
-    for AIndex := 0 to High(FRows) do
-    begin
-      FRows[AIndex].HasHeading := FGrouped and
-        ((FRows[AIndex].Group <> APreviousGroup) or
-        (FRows[AIndex].Category <> APreviousCategory));
-      APreviousGroup := FRows[AIndex].Group;
-      APreviousCategory := FRows[AIndex].Category;
-      Items.Add(FRows[AIndex].Data.Caption);
-      if FRows[AIndex].Data.Id = ASelectedId then
-        ASelection := AIndex;
-      if FRows[AIndex].Data.Id = ATopId then
-        ATop := AIndex;
-    end;
-    ItemIndex := ASelection;
-    if Count > 0 then
-      TopIndex := EnsureRange(ATop, 0, Count - 1);
+    for AIndex := 0 to High(ARows) do
+      AIds.Add(ARows[AIndex].Data.Id, False);
+    for AIndex := High(FRows) downto 0 do
+      if AIds.ContainsKey(FRows[AIndex].Data.Id) then
+        AIds[FRows[AIndex].Data.Id] := True
+      else
+      begin
+        FRows[AIndex].Visible := False;
+        if FHotId = FRows[AIndex].Data.Id then
+          FHotId := '';
+        Items.Delete(AIndex);
+        System.Delete(FRows, AIndex, 1);
+      end;
+    for AIndex := 0 to High(ARows) do
+      if not AIds[ARows[AIndex].Data.Id] then
+      begin
+        System.Insert(ARows[AIndex], FRows, AIndex);
+        try
+          Items.Insert(AIndex, ARows[AIndex].Data.Caption);
+        except
+          System.Delete(FRows, AIndex, 1);
+          raise;
+        end;
+      end;
   finally
-    Items.EndUpdate;
+    AIds.Free;
+  end;
+end;
+
+{作用：合并最新快照。使用位置：无捕获的刷新及点击结束。
+ 实现方法：结构变化按 ID 保持锚点，普通更新不重设选中行。写入时间：2026-12-21 23:09。}
+procedure TNetelSidebarRows.ApplyRows(const ARows: TArray<TDisplayRow>;
+  const ASelectedId: string; AFinishClick: Boolean);
+var
+  AIndex, ATop, ANewTop: Integer;
+  ATopId: string;
+  AStructure: Boolean;
+begin
+  AStructure := Length(FRows) <> Length(ARows);
+  if not AStructure then
+    for AIndex := 0 to High(ARows) do
+      if FRows[AIndex].Data.Id <> ARows[AIndex].Data.Id then
+      begin
+        AStructure := True;
+        Break;
+      end;
+  ATop := TopIndex;
+  if (ATop >= 0) and (ATop < Length(FRows)) then
+    ATopId := FRows[ATop].Data.Id;
+  FUpdating := True;
+  try
+    if AStructure then
+      SyncStructure(ARows);
+    for AIndex := 0 to High(ARows) do
+      UpdateRow(AIndex, ARows[AIndex]);
+    if AStructure or AFinishClick or (ASelectedId <> FSelectedId) then
+    begin
+      ItemIndex := IndexById(FRows, ASelectedId);
+      FSelectedId := ASelectedId;
+      if Count > 0 then
+      begin
+        ANewTop := IndexById(FRows, ATopId);
+        if not FGrouped and (ATop <= 0) then
+          ANewTop := 0;
+        if ANewTop < 0 then
+          ANewTop := EnsureRange(ATop, 0, Count - 1);
+        TopIndex := ANewTop;
+      end;
+    end;
+  finally
     FUpdating := False;
   end;
+end;
+
+{作用：接收列表。使用位置：主窗口输入 PIN。
+ 实现方法：鼠标捕获时只更新原位置的内容，保留最新结构至选择完成。写入时间：2026-12-04 16:00。}
+procedure TNetelSidebarRows.SetRows(const ARows: TArray<TSidebarRow>; const ASelectedId: string);
+var
+  ANew: TArray<TDisplayRow>;
+  AIndex, ATarget: Integer;
+  ARow: TDisplayRow;
+  APositions: TDictionary<string, Integer>;
+  AFinishClick: Boolean;
+begin
+  ANew := PrepareRows(ARows);
+  if GetCapture = Handle then
+  begin
+    FPending := True;
+    FPendingRows := ANew;
+    FPendingId := ASelectedId;
+    APositions := TDictionary<string, Integer>.Create;
+    try
+      for AIndex := 0 to High(ANew) do
+        APositions.Add(ANew[AIndex].Data.Id, AIndex);
+      for AIndex := 0 to High(FRows) do
+        if APositions.TryGetValue(FRows[AIndex].Data.Id, ATarget) then
+        begin
+          ARow := FRows[AIndex];
+          ARow.Data := ANew[ATarget].Data;
+          UpdateRow(AIndex, ARow);
+        end;
+    finally
+      APositions.Free;
+    end;
+    Exit;
+  end;
+  AFinishClick := FPending;
+  FPending := False;
+  FPendingRows := nil;
+  FPendingId := '';
+  ApplyRows(ANew, ASelectedId, AFinishClick);
+end;
+
+{作用：在原生选择通知之后补排，并提供自绘行的当前标题。使用位置：列表窗口消息。
+ 实现方法：丢失捕获时向本窗口投递消息，键盘匹配和 Items 读取均使用当前行。写入时间：2026-12-21 23:11。}
+procedure TNetelSidebarRows.WndProc(var AMessage: TMessage);
+var
+  AIndex, AOffset: Integer;
+  AText: string;
+begin
+  case AMessage.Msg of
+    WM_APPLY_SIDEBAR:
+      begin
+        if FPending and (GetCapture <> Handle) and not (csDestroying in ComponentState) then
+        begin
+          FPending := False;
+          ApplyRows(FPendingRows, FPendingId, True);
+          FPendingRows := nil;
+          FPendingId := '';
+        end;
+        Exit;
+      end;
+    LB_GETTEXTLEN, LB_GETTEXT:
+      if AMessage.WParam < NativeUInt(Length(FRows)) then
+      begin
+        AText := FRows[AMessage.WParam].Data.Caption;
+        AMessage.Result := Length(AText);
+        if (AMessage.Msg = LB_GETTEXT) and (AMessage.LParam <> 0) then
+          StrPCopy(PChar(AMessage.LParam), AText);
+        Exit;
+      end;
+    LB_FINDSTRING, LB_FINDSTRINGEXACT:
+      if (AMessage.LParam <> 0) and (Length(FRows) > 0) then
+      begin
+        AText := PChar(AMessage.LParam);
+        AMessage.Result := LB_ERR;
+        AIndex := Integer(AMessage.WParam);
+        if (AIndex < -1) or (AIndex > High(FRows)) then
+          Exit;
+        for AOffset := 1 to Length(FRows) do
+        begin
+          AIndex := (AIndex + 1) mod Length(FRows);
+          if FRows[AIndex].Visible and
+            ((AMessage.Msg = LB_FINDSTRING) and StartsText(AText, FRows[AIndex].Data.Caption) or
+            SameText(AText, FRows[AIndex].Data.Caption)) then
+          begin
+            AMessage.Result := AIndex;
+            Break;
+          end;
+        end;
+        Exit;
+      end;
+  end;
+  inherited;
+  if (AMessage.Msg = WM_CAPTURECHANGED) and FPending and HandleAllocated and
+    not (csDestroying in ComponentState) then
+    PostMessage(Handle, WM_APPLY_SIDEBAR, 0, 0);
 end;
 
 {作用：读取当前选中的条目标识。使用位置：Frame 发送选择 PIN。
@@ -258,7 +477,11 @@ begin
   AIndex := ItemIndex;
   if FUpdating or (AIndex < 0) or (AIndex > High(FRows)) then
     Exit('');
+  if not FRows[AIndex].Visible then
+    Exit('');
   Result := FRows[AIndex].Data.Id;
+  if FPending and (IndexById(FPendingRows, Result) < 0) then
+    Result := '';
 end;
 
 {作用：为列表测量条目高度。使用位置：添加列表条目及 DPI 缩放。
@@ -341,6 +564,8 @@ begin
   ACanvas.Brush.Style := bsSolid;
   ACanvas.Brush.Color := Color;
   ACanvas.FillRect(ARect);
+  if not ARow.Visible then
+    Exit;
   ACanvas.Font.Assign(Font);
   if ARow.HasHeading then
   begin
@@ -436,12 +661,13 @@ begin
   inherited MouseMove(AShift, AX, AY);
   AIndex := ItemAtPos(Point(AX, AY), True);
   if (AIndex >= 0) and (AIndex <= High(FRows)) and
-    not IsGroupHeading(Point(AX, AY)) then
+    FRows[AIndex].Visible and not IsGroupHeading(Point(AX, AY)) then
     AId := FRows[AIndex].Data.Id;
   if FHotId <> AId then
   begin
+    InvalidateRow(IndexById(FRows, FHotId));
     FHotId := AId;
-    Invalidate;
+    InvalidateRow(IndexById(FRows, FHotId));
   end;
 end;
 
@@ -452,8 +678,8 @@ begin
   inherited;
   if FHotId = '' then
     Exit;
+  InvalidateRow(IndexById(FRows, FHotId));
   FHotId := '';
-  Invalidate;
 end;
 
 {作用：定位侧栏菜单目标。使用位置：聊天列表和联系人列表。
@@ -471,6 +697,9 @@ begin
     AIndex := ItemAtPos(APoint, True);
   end;
   if FUpdating or (AIndex < 0) or (AIndex > High(FRows)) then
+    Exit(-1);
+  if not FRows[AIndex].Visible or
+    (FPending and (IndexById(FPendingRows, FRows[AIndex].Data.Id) < 0)) then
     Exit(-1);
   ARow := FRows[AIndex].Data;
   Result := AIndex;

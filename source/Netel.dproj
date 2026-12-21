@@ -307,6 +307,7 @@
         <DCCReference Include="Common\P2P.Json.pas"/>
         <DCCReference Include="Common\P2P.Identity.pas"/>
         <DCCReference Include="Common\P2P.Protocol.pas"/>
+        <DCCReference Include="Common\P2P.GroupSecurity.pas"/>
         <DCCReference Include="Network\P2P.Udp.Intf.pas"/>
         <DCCReference Include="Network\P2P.UdpTransport.pas"/>
         <DCCReference Include="Network\P2P.Peer.Intf.pas"/>

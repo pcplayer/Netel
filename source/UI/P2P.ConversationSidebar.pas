@@ -13,6 +13,8 @@ type
 
   TSidebarRow = record
     Id, Caption, SortCaption, Subtitle, TimeText, AvatarId: string;
+    AvatarContent: string;
+    LastIncomingSequence: Int64;
     HasAvatar, IsFriend, PeerAuthenticated, Pinned: Boolean;
   end;
 

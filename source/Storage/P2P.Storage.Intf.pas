@@ -18,6 +18,11 @@ type
     Outgoing: Boolean;
   end;
 
+  TIncomingSequence = record
+    ChatId: string;
+    Sequence: Int64;
+  end;
+
   IChatStore = interface
     ['{B450670E-9525-4F4D-969A-2AE33424DF6A}']
     function ReadState(const AKey: string): string;
@@ -28,6 +33,7 @@ type
     procedure DeleteChatHistory(const AChatId, AChatState: string);
     function NextMessageSequence: Int64;
     function AddMessage(const AChatId: string; const AMessage: TChatMessage): Boolean;
+    function ReadIncomingSequences(const AChatId: string): TArray<TIncomingSequence>;
     function ReadHistory(const AChatId: string; ABefore: Int64;
       ALimit: Integer): TArray<TChatMessage>;
     function ReadImage(const AChatId: string; ASequence: Int64): TBytes;

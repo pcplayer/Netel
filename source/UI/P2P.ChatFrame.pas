@@ -3,9 +3,11 @@
 interface
 
 uses
-  System.Classes, Vcl.ActnList, System.SysUtils, System.Types, System.Generics.Collections, Winapi.Messages, Vcl.Controls,
+  System.Classes, Vcl.ActnList, System.SysUtils, System.Types, System.Generics.Collections,
+  Winapi.Messages, Winapi.Windows, Vcl.Controls, Vcl.AppEvnts,
   Vcl.Forms, Vcl.StdCtrls, Vcl.ExtCtrls, Vcl.Graphics, Vcl.Dialogs,
   P2P.Comm.Intf, P2P.CommData, P2P.Protocol, Daisy.VCL.Button,
+  P2P.GroupSecurity, Daisy.VCL.Toast, Daisy.VCL.TextArea,
   Daisy.Tables, Daisy.VCL.Table, P2P.Connection.Intf,
   Daisy.VCL.TextInput, Daisy.VCL.Chat, Daisy.Theme, P2P.Settings, Netel.Voice.Intf, Netel.Voice.Message;
 
@@ -34,6 +36,7 @@ type
     BubbleVariants: TChatBubbleVariants;
     Rows: TArray<TChatDisplayRow>;
     GroupMembers: TArray<TGroupMemberRow>;
+    GroupSecurity: TGroupSummary;
     ImageData, VoiceData: TBytes;
     Sequence: Int64;
     IsImage, IsVoice: Boolean;
@@ -69,6 +72,13 @@ type
   TChatNameResolver = function(const APeerId: string): string of object;
 
   TChatFrame = class(TFrame, ICommReceiver)
+    SecurityStrip: TPanel;
+    SecurityCounts: TLabel;
+    SecurityButton: TDaisyButton;
+    SecurityAction: TAction;
+    SecurityDetails: TDaisyTextArea;
+    SecurityToast: TDaisyToast;
+    SecurityEvents: TApplicationEvents;
     ButtonActions: TActionList;
     RenameAction, SendAction, SendImageAction, CaptureAction, RemoveImageAction: TAction;
     FTitle, ConnectionDetails: TLabel;
@@ -83,6 +93,7 @@ type
     RenameButton, VoiceButton, GroupVoiceButton, GroupMembersButton: TDaisyButton;
     VoiceAction: TAction;
     VoiceTimer: TTimer;
+    procedure ToggleSecurity(ASender: TObject);
     procedure VoiceMouseDown(ASender: TObject; AButton: TMouseButton;
       AShift: TShiftState; AX, AY: Integer);
     procedure VoiceMouseUp(ASender: TObject; AButton: TMouseButton;
@@ -101,6 +112,7 @@ type
     procedure ResizeHistory(ASender: TObject);
     procedure ScrollHistory(ASender: TObject);
   private
+    FLastSecurity: TDaisyVariant;
     FRows: TArray<TChatDisplayRow>;
     FOffsets: TArray<Integer>;
     FMeasure: TChatTextRow;
@@ -121,6 +133,10 @@ type
     FPendingImage: TBytes;
     FImageRequest: Int64;
     FImageSending: Boolean;
+    procedure RefreshSecurity(const AUpdate: TChatPinData);
+    procedure CloseSecurity;
+    procedure SecurityMessage(var AMessage: TMsg; var AHandled: Boolean);
+    procedure PositionSecurity;
     procedure FinishVoiceHold(ASubmit: Boolean);
     procedure CancelVoiceActivity;
     procedure PlayVoiceRow(ASender: TObject);
@@ -170,7 +186,7 @@ function GroupMemberRows(const AMembers: TArray<string>; const AContacts: TArray
 implementation
 
 uses
-  System.Actions, System.Math, System.TypInfo, Winapi.Windows, Winapi.Imm, System.UITypes,
+  System.Actions, System.Math, System.TypInfo, Winapi.Imm, System.UITypes,
   Vcl.Imaging.Jpeg, Daisy.Widgets, P2P.ChatImageForm, P2P.ScreenCaptureForm;
 
 {$R *.dfm}
@@ -476,6 +492,8 @@ var
 begin
   if not Assigned(FMeasure) or not Assigned(Parent) then
     Exit;
+  if SecurityDetails.Visible then
+    PositionSecurity;
   ATop := HistoryScroll.Position;
   AFollow := (Length(FRows) = 0) or (ATop >= HistoryScroll.Max);
   if (HistoryPanel.ClientWidth <> FLayoutWidth) or (CurrentPPI <> FLayoutPpi) then
@@ -953,7 +971,15 @@ procedure TChatFrame.CMShowingChanged(var AMessage: TMessage);
 begin
   inherited;
   if not Showing then
+  begin
+    if Assigned(SecurityDetails) and not (csDestroying in ComponentState) then
+    begin
+      CloseSecurity;
+      SecurityToast.Clear;
+      FLastSecurity := dvDefault;
+    end;
     CancelVoiceActivity;
+  end;
 end;
 
 {作用：保存一个可复用的缩略图。使用位置：缩略图 PIN 回读。
@@ -1208,6 +1234,157 @@ begin
   Publish(cpRename, '');
 end;
 
+{作用：定位群聊详情。使用位置：展开和视口缩放。
+ 实现方法：贴合按钮下缘，按当前 DPI 和可用空间限制大小。写入时间：2026-12-21 20:33。}
+procedure TChatFrame.PositionSecurity;
+var
+  ATop: Integer;
+begin
+  ATop := SecurityStrip.Top + SecurityStrip.Height;
+  SecurityDetails.SetBounds(0, ATop, Min(ClientWidth, MulDiv(420, CurrentPPI, 96)),
+    Max(0, Min(ClientHeight - ATop, MulDiv(256, CurrentPPI, 96))));
+end;
+
+{作用：收起群聊详情。使用位置：外部点击、切换会话及重复点击。
+ 实现方法：解除临时消息观察并隐藏详情。写入时间：2026-12-21 20:33。}
+procedure TChatFrame.CloseSecurity;
+begin
+  SecurityEvents.OnMessage := nil;
+  SecurityDetails.Hide;
+end;
+
+{作用：处理群聊详情外部操作。使用位置：详情展开期间。
+ 实现方法：按屏幕坐标排除按钮和详情，不拦截其他控件点击。写入时间：2026-12-21 20:33。}
+procedure TChatFrame.SecurityMessage(var AMessage: TMsg; var AHandled: Boolean);
+begin
+  if (AMessage.message = WM_KEYDOWN) and (AMessage.wParam = VK_ESCAPE) then
+  begin
+    CloseSecurity;
+    AHandled := True;
+  end
+  else if ((AMessage.message = WM_LBUTTONDOWN) or (AMessage.message = WM_RBUTTONDOWN) or
+    (AMessage.message = WM_NCLBUTTONDOWN)) and
+    not SecurityButton.ClientRect.Contains(SecurityButton.ScreenToClient(AMessage.pt)) and
+    not SecurityDetails.ClientRect.Contains(SecurityDetails.ScreenToClient(AMessage.pt)) then
+    CloseSecurity;
+end;
+
+{作用：切换群聊详情。使用位置：顶部安全按钮 Action。
+ 实现方法：展开只读文本并开始观察外部点击。写入时间：2026-12-21 20:33。}
+procedure TChatFrame.ToggleSecurity(ASender: TObject);
+begin
+  if SecurityDetails.Visible or not SecurityStrip.Visible then
+  begin
+    CloseSecurity;
+    Exit;
+  end;
+  PositionSecurity;
+  SecurityDetails.Show;
+  SecurityDetails.BringToFront;
+  SecurityEvents.OnMessage := SecurityMessage;
+end;
+
+{作用：标识群成员。使用位置：风险链路列表。
+ 实现方法：同名或未知时附上编号以便区分。写入时间：2026-12-21 20:33。}
+function SecurityMember(const ARows: TArray<TGroupMemberRow>; AIndex: Integer): string;
+var
+  AOther: Integer;
+begin
+  Result := ARows[AIndex].Name;
+  for AOther := 0 to High(ARows) do
+    if (Result = '未知') or ((AOther <> AIndex) and SameText(Result, ARows[AOther].Name)) then
+      Exit(Result + ' ' + ARows[AIndex].Guid);
+end;
+
+{作用：呈现群内风险。使用位置：标题快照 PIN。
+ 实现方法：优先显示明文，列出问题成员对，仅在明确状态转换时提醒。写入时间：2026-12-21 20:33。}
+procedure TChatFrame.RefreshSecurity(const AUpdate: TChatPinData);
+var
+  ASummary: TGroupSummary;
+  AVariant: TDaisyVariant;
+  ATitle, AText, ACounts, APair, AFirstPlain: string;
+  AFirst, ASecond: Integer;
+begin
+  SecurityStrip.Visible := Length(AUpdate.GroupMembers) > 0;
+  if not SecurityStrip.Visible then
+  begin
+    CloseSecurity;
+    SecurityToast.Hide;
+    FLastSecurity := dvDefault;
+    Exit;
+  end;
+  ASummary := AUpdate.GroupSecurity;
+  AVariant := dvWarning;
+  ATitle := '加密状态未确认';
+  ACounts := '正在获取连接状态';
+  AText := '';
+  AFirstPlain := '';
+  if (ASummary.Count = Length(AUpdate.GroupMembers)) and (ASummary.Count <= GROUP_MEMBER_LIMIT) then
+  begin
+    if ASummary.Plain > 0 then
+    begin
+      AVariant := dvError;
+      ATitle := '存在明文连接';
+      AText := '部分群消息可能以明文传输，请勿发送敏感信息。' + sLineBreak;
+    end
+    else if ASummary.Unknown = 0 then
+    begin
+      if ASummary.Encrypted > 0 then
+      begin
+        AVariant := dvSuccess;
+        ATitle := '全部已加密';
+      end
+      else
+      begin
+        AVariant := dvNeutral;
+        ATitle := '暂无活动连接';
+      end;
+    end;
+    ACounts := Format('已加密 %d  ·  明文 %d  ·  未确认 %d',
+      [ASummary.Encrypted, ASummary.Plain, ASummary.Unknown]);
+    if ASummary.Offline > 0 then
+      ACounts := Format('本机未连接 %d 人  ·  ', [ASummary.Offline]) + ACounts;
+    AText := AText + Format('成员 %d 人', [ASummary.Count]) + sLineBreak;
+    for AFirst := 0 to ASummary.Count - 1 do
+      for ASecond := AFirst + 1 to ASummary.Count - 1 do
+        if ASummary.Pairs[AFirst, ASecond] in [glPlain, glUnknown] then
+        begin
+          APair := SecurityMember(AUpdate.GroupMembers, AFirst) + ' ↔ ' +
+            SecurityMember(AUpdate.GroupMembers, ASecond);
+          if ASummary.Pairs[AFirst, ASecond] = glPlain then
+          begin
+            if AFirstPlain = '' then
+              AFirstPlain := APair;
+            AText := AText + '明文　';
+          end
+          else
+            AText := AText + '未确认　';
+          AText := AText + APair + sLineBreak;
+        end;
+  end;
+  SecurityAction.Caption := ATitle + ' ▾';
+  SecurityAction.Hint := '查看群聊加密详情 · ' + ATitle;
+  SecurityButton.Variant := AVariant;
+  SecurityCounts.Caption := '  ' + ACounts;
+  SecurityCounts.Hint := ACounts;
+  AText := ATitle + sLineBreak + ACounts + sLineBreak + AText +
+    '仅统计当前可见的普通群聊链路。其他成员间的状态来自定期报告，可能有延迟。';
+  if SecurityDetails.Text <> AText then
+    SecurityDetails.Text := AText;
+  if ((FLastSecurity = dvSuccess) and (AVariant = dvError)) or
+    ((FLastSecurity = dvError) and (AVariant = dvSuccess)) then
+  begin
+    SecurityToast.Show;
+    SecurityToast.BringToFront;
+    if AVariant = dvError then
+      SecurityToast.Post('群聊出现明文连接：' + AFirstPlain, dvError)
+    else
+      SecurityToast.Post('当前群聊连接已恢复加密', dvSuccess);
+  end;
+  if AVariant <> dvWarning then
+    FLastSecurity := AVariant;
+end;
+
 {作用：展开或收起连接路径。使用位置：私聊标题。
  实现方法：切换详情标签的显示状态。写入时间：2026-11-29 12:00。}
 procedure TChatFrame.ToggleConnection(ASender: TObject);
@@ -1232,6 +1409,7 @@ begin
   begin
     ApplyBubbleVariants(AUpdate.BubbleVariants);
     RefreshGroupMembers(AUpdate.GroupMembers);
+    RefreshSecurity(AUpdate);
     FTitle.Caption := AUpdate.Text;
     FTitle.Hint := AUpdate.Hint;
     if AUpdate.HasConnectionDetails then

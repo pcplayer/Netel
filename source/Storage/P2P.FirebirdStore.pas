@@ -86,6 +86,7 @@ type
     procedure DeleteChatHistory(const AChatId, AChatState: string);
     function NextMessageSequence: Int64;
     function AddMessage(const AChatId: string; const AMessage: TChatMessage): Boolean;
+    function ReadIncomingSequences(const AChatId: string): TArray<TIncomingSequence>;
     function ReadHistory(const AChatId: string; ABefore: Int64;
       ALimit: Integer): TArray<TChatMessage>;
     function ReadImage(const AChatId: string; ASequence: Int64): TBytes;
@@ -644,6 +645,41 @@ begin
     end;
   finally
     AData.Free;
+  end;
+end;
+
+{作用：读取各会话最后一次收信的本机入库序号。使用位置：聊天服务恢复与收发交错后的刷新。
+ 实现方法：空 ID 一次汇总全部会话，指定 ID 时只查询该会话，不读取消息正文。写入时间：2026-12-21 23:07。}
+function TFirebirdStore.ReadIncomingSequences(const AChatId: string): TArray<TIncomingSequence>;
+var
+  ASql: string;
+  AData: TFDQuery;
+  AItems: TList<TIncomingSequence>;
+  AItem: TIncomingSequence;
+begin
+  ASql := 'select CHAT_ID, max(SEQ_ID) from CHAT_MESSAGE where OUTGOING = false';
+  if AChatId <> '' then
+    ASql := ASql + ' and CHAT_ID = :CHAT';
+  AItems := TList<TIncomingSequence>.Create;
+  try
+    AData := Query(ASql + ' group by CHAT_ID');
+    try
+      if AChatId <> '' then
+        AData.ParamByName('CHAT').AsString := AChatId;
+      AData.Open;
+      while not AData.Eof do
+      begin
+        AItem.ChatId := AData.Fields[0].AsString;
+        AItem.Sequence := AData.Fields[1].AsLargeInt;
+        AItems.Add(AItem);
+        AData.Next;
+      end;
+      Result := AItems.ToArray;
+    finally
+      AData.Free;
+    end;
+  finally
+    AItems.Free;
   end;
 end;
 

@@ -683,8 +683,11 @@ begin
     begin
       AUpdate.Text := AUpdate.Text + Format('  · %d 位成员', [Length(AChat.Members)]);
       if not AChat.Closed then
+      begin
+        AUpdate.GroupSecurity := AChat.GroupSecurity;
         AUpdate.GroupMembers := GroupMemberRows(AChat.Members, FContacts,
           FLocalProfile.PeerId, FLocalProfile.Name, DescribePeer);
+      end;
       for AMember in AChat.Members do
         AUpdate.Hint := AUpdate.Hint + DescribePeer(AMember) +
           PeerSecurityCaption(AMember) + sLineBreak;

@@ -4,7 +4,7 @@ interface
 
 uses
   System.SysUtils, System.Classes, System.Generics.Collections, P2P.Comm.Intf, P2P.Connection.Intf,
-  P2P.Session.Intf, P2P.SessionBinding, P2P.Stable.Intf, P2P.Protocol,
+  P2P.Session.Intf, P2P.SessionBinding, P2P.Stable.Intf, P2P.Protocol, P2P.GroupSecurity,
   P2P.Identity, P2P.SecureChannel, mormot.crypt.ecc256r1;
 
 const
@@ -179,6 +179,7 @@ type
     procedure ConfigureSecurity(AOnKey: TSessionKeyLookup; AOnIdentity: TSessionIdentityLookup;
       AOnEpoch: TSessionEpochLookup);
     procedure ResetSecurity(const APeerId: string);
+    function ReadGroupLink(const APeerId: string): TGroupLink;
     function SecurityMode(const APeerId: string): TPeerSecurityMode;
     function SecurityStatus(const APeerId: string; out APeerAuthenticated: Boolean): TPeerSecurityMode;
     function PlainOverride(const APeerId: string): Boolean;
@@ -546,6 +547,29 @@ begin
   begin
     Result := psPending;
     APeerAuthenticated := False;
+  end;
+end;
+
+{作用：读取群成员的链路快照。使用位置：群状态同步和接收。
+ 实现方法：只观察当前在线通道，以本机凭据编号区分连接。写入时间：2026-12-21 20:30。}
+function TSessionManager.ReadGroupLink(const APeerId: string): TGroupLink;
+var
+  AChannel: TSessionPeerSecurity;
+begin
+  Result := Default(TGroupLink);
+  if not IsOnline(APeerId) then
+  begin
+    Result.State := glOffline;
+    Exit;
+  end;
+  AChannel := SecurityChannel(APeerId);
+  if not Assigned(AChannel) then
+    Exit;
+  Result.Generation := AChannel.RpcProof;
+  Result.Verified := AChannel.PeerAuthenticated;
+  case AChannel.Mode of
+    psPlain: Result.State := glPlain;
+    psEncrypted: Result.State := glEncrypted;
   end;
 end;
 
@@ -933,6 +957,7 @@ begin
   if Length(APayload) = 0 then
     Exit;
   if (APayload[0] = Byte(Ord(GroupStateCommand))) or
+    (APayload[0] = Byte(Ord(GroupSecurityCommand))) or
     (APayload[0] = Byte(Ord(FriendStateCommand))) or
     (APayload[0] = Byte(Ord(FriendProfileCommand))) then
   begin

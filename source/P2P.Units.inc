@@ -10,6 +10,7 @@
   P2P.Json in 'Common\P2P.Json.pas',
   P2P.Identity in 'Common\P2P.Identity.pas',
   P2P.Protocol in 'Common\P2P.Protocol.pas',
+  P2P.GroupSecurity in 'Common\P2P.GroupSecurity.pas',
   P2P.Udp.Intf in 'Network\P2P.Udp.Intf.pas',
   P2P.UdpTransport in 'Network\P2P.UdpTransport.pas',
   P2P.Relay.Protocol in 'Network\P2P.Relay.Protocol.pas',

@@ -5,7 +5,7 @@ interface
 uses
   System.SysUtils, System.Generics.Collections, P2P.Chat.Intf, P2P.Storage.Intf,
   P2P.Connection.Intf, P2P.Session.Intf, P2P.Comm.Intf, P2P.Board.Data,
-  P2P.Peer.Intf, P2P.PeerList;
+  P2P.Peer.Intf, P2P.PeerList, P2P.GroupSecurity;
 
 type
   TSessionFriendConfirmed = procedure(const APeerId: string) of object;
@@ -32,7 +32,9 @@ type
     FVersion: UInt64;
     FIncomingChatHandler: TIncomingChatHandler;
     FGroupJoinedHandler: TGroupJoinedHandler;
-    FLastSync: UInt64;
+    FLastSync, FLastSecurityPoll: UInt64;
+    FGroupSecurity: TObjectDictionary<string, TGroupSecurity>;
+    FReadGroupLink: TReadGroupLink;
     FContacts: TDictionary<string, TContact>;
     FFriends: TDictionary<string, TFriendRequest>;
     FPeers: TPeerList;
@@ -41,11 +43,13 @@ type
     FOnFriendConfirmed: TSessionFriendConfirmed;
     FOnPeerOffline: TSessionFriendConfirmed;
     FChats: TDictionary<string, TChatInfo>;
+    FLastIncoming: TDictionary<string, Int64>;
     FLastMessages: TDictionary<string, TChatMessage>;
     FStore: IChatStore;
     FSessions: ISessionManager;
     FPool: ICommDataPool;
     FOutbound: ICommSender;
+    function LastIncoming(const AId: string; const ALast: TChatMessage): Int64;
     procedure PumpBoard;
     function BoardPeerOnline(const APeerId: string): Boolean;
     procedure Submit(const APeerId, AChatId: string; AIsGroup: Boolean;
@@ -62,6 +66,9 @@ type
       ANewChat: Boolean): Integer;
     function DirectInfo(const APeerId: string): TChatInfo;
     procedure SaveChat(const AChanged: TChatInfo; ADeleteHistory: Boolean = False);
+    function Monitor(const AChat: TChatInfo): TGroupSecurity;
+    procedure RefreshGroupSecurity(ANow: UInt64);
+    procedure ReceiveSecurity(const APeerId: string; const APayload: TBytes);
     procedure SyncGroups;
     procedure SyncFriends;
     procedure SendFriendState(const ARequest: TFriendRequest; ADecision: Integer);
@@ -74,6 +81,7 @@ type
       const ASessions: ISessionManager; APeers: TPeerList);
     destructor Destroy; override;
     procedure Pump;
+    property OnReadGroupLink: TReadGroupLink write FReadGroupLink;
     procedure AllowProfilePeer(const APeerId: string);
     function ProfilePeerIds: TArray<string>;
     function IsProfilePeer(const APeerId: string): Boolean;
@@ -129,6 +137,7 @@ uses
 
 const
   GroupSyncInterval = 1500;
+  SECURITY_POLL_MS = 500;
   // 队列及入站画板回调仅由通讯所有者线程访问。
   BOARD_QUEUE_MAX_BYTES = 64 * 1024 * 1024;
   BOARD_QUEUE_MAX_OPERATIONS = 16384;
@@ -184,6 +193,8 @@ begin
     APayload := AData.CopyPayload;
     if (Length(APayload) > 0) and (APayload[0] = Byte(Ord(FriendStateCommand))) then
       ReceiveFriend(AContext.PeerId, APayload)
+    else if (Length(APayload) > 0) and (APayload[0] = Byte(Ord(GroupSecurityCommand))) then
+      ReceiveSecurity(AContext.PeerId, APayload)
     else if (Length(APayload) = 0) or (APayload[0] <> Byte(Ord(FriendProfileCommand))) then
       ReceiveGroup(AContext.PeerId, APayload);
   end
@@ -203,13 +214,17 @@ end;
   Method: Restore contacts and sessions from the configured store. }
 constructor TChatService.Create(const AId: string; const AStore: IChatStore;
   const ASessions: ISessionManager; APeers: TPeerList);
+var
+  AIncoming: TIncomingSequence;
 begin
   inherited Create;
   FId := AId;
   FStore := AStore;
   FSessions := ASessions;
   FContacts := TDictionary<string, TContact>.Create;
+  FGroupSecurity := TObjectDictionary<string, TGroupSecurity>.Create([doOwnsValues]);
   FChats := TDictionary<string, TChatInfo>.Create;
+  FLastIncoming := TDictionary<string, Int64>.Create;
   FLastMessages := TDictionary<string, TChatMessage>.Create;
   FFriends := TDictionary<string, TFriendRequest>.Create;
   FPeers := APeers;
@@ -218,6 +233,8 @@ begin
   FChatWrites := TQueue<TPendingChatWrite>.Create;
   Restore;
   RestoreFriends;
+  for AIncoming in FStore.ReadIncomingSequences('') do
+    FLastIncoming.AddOrSetValue(AIncoming.ChatId, AIncoming.Sequence);
 end;
 
 { Purpose: Release local state. Usage: Shutdown after the event loop stops.
@@ -228,7 +245,9 @@ begin
   FChatWrites.Free;
   FProfilePeers.Free;
   FFriends.Free;
+  FLastIncoming.Free;
   FLastMessages.Free;
+  FGroupSecurity.Free;
   FChats.Free;
   FContacts.Free;
   inherited Destroy;
@@ -331,8 +350,68 @@ begin
   finally
     ARoot.Free;
   end;
+  if AChanged.IsGroup and (AChanged.Closed or not FChats.TryGetValue(AChanged.Id, AChat) or
+    (AChanged.Revision <> AChat.Revision)) then
+  begin
+    FGroupSecurity.Remove(AChanged.Id);
+    FLastSecurityPoll := 0;
+  end;
   FChats.AddOrSetValue(AChanged.Id, AChanged);
   Inc(FVersion);
+end;
+
+{作用：取得当前群版本的报告缓存。使用位置：群控制接收和轮询。
+ 实现方法：只为包含本机的活动群创建对象。写入时间：2026-12-21 20:30。}
+function TChatService.Monitor(const AChat: TChatInfo): TGroupSecurity;
+begin
+  if not AChat.IsGroup or AChat.Closed or (Length(AChat.Members) > GROUP_MEMBER_LIMIT) or
+    not TGroupChatSession.HasMember(AChat.Members, FId) then
+    Exit(nil);
+  if not FGroupSecurity.TryGetValue(AChat.Id, Result) then
+  begin
+    Result := TGroupSecurity.Create(AChat.Id, FId, AChat.Revision, AChat.Members);
+    FGroupSecurity.Add(AChat.Id, Result);
+  end;
+end;
+
+{作用：接收群链路状态。使用位置：可靠 Session 0。
+ 实现方法：仅向已知群转交本群成员的当前连接报告。写入时间：2026-12-21 20:30。}
+procedure TChatService.ReceiveSecurity(const APeerId: string; const APayload: TBytes);
+var
+  AChat: TChatInfo;
+  AMonitor: TGroupSecurity;
+begin
+  if not Assigned(FReadGroupLink) or not FChats.TryGetValue(TGroupSecurity.ReadId(APayload), AChat) or
+    not TGroupChatSession.HasMember(AChat.Members, APeerId) then
+    Exit;
+  AMonitor := Monitor(AChat);
+  if Assigned(AMonitor) then
+    AMonitor.Receive(APeerId, APayload, FReadGroupLink(APeerId), GetTickCount64);
+end;
+
+{作用：同步群加密状态。使用位置：通讯线程 Pump。
+ 实现方法：变更时通知快照，复用同一份载荷逐成员提交。写入时间：2026-12-21 20:30。}
+procedure TChatService.RefreshGroupSecurity(ANow: UInt64);
+var
+  AChat: TChatInfo;
+  AMonitor: TGroupSecurity;
+  APayload: TBytes;
+  AIndex: Integer;
+begin
+  if not Assigned(FReadGroupLink) then
+    Exit;
+  for AChat in FChats.Values do
+  begin
+    AMonitor := Monitor(AChat);
+    if not Assigned(AMonitor) then
+      Continue;
+    if AMonitor.Refresh(FReadGroupLink, ANow, APayload) then
+      Inc(FVersion);
+    if Length(APayload) > 0 then
+      for AIndex := 0 to High(AChat.Members) do
+        if AMonitor.CanReport(AIndex) then
+          Submit(AChat.Members[AIndex], '', True, APayload, True);
+  end;
 end;
 
 { Purpose: Process networking. Usage: The application's owner thread.
@@ -345,6 +424,11 @@ begin
   RetryChatWrites;
   PumpBoard;
   ANow := GetTickCount64;
+  if (FLastSecurityPoll = 0) or (ANow - FLastSecurityPoll >= SECURITY_POLL_MS) then
+  begin
+    FLastSecurityPoll := ANow;
+    RefreshGroupSecurity(ANow);
+  end;
   if (FLastSync = 0) or (ANow - FLastSync >= GroupSyncInterval) then
   begin
     FLastSync := ANow;
@@ -388,6 +472,26 @@ begin
   Result := FContacts.Values.ToArray;
 end;
 
+{作用：保持收信排名独立于发信摘要。使用位置：会话快照。
+ 实现方法：新增收信标为 -1，优先复用最新消息序号，同一轮又发信时才单独回查。写入时间：2026-12-21 23:07。}
+function TChatService.LastIncoming(const AId: string; const ALast: TChatMessage): Int64;
+var
+  AItem: TIncomingSequence;
+begin
+  if not FLastIncoming.TryGetValue(AId, Result) then
+    Exit(0);
+  if Result >= 0 then
+    Exit;
+  Result := ALast.Sequence;
+  if ALast.Outgoing then
+  begin
+    Result := 0;
+    for AItem in FStore.ReadIncomingSequences(AId) do
+      Result := AItem.Sequence;
+  end;
+  FLastIncoming.AddOrSetValue(AId, Result);
+end;
+
 {作用：发布会话及最近一条消息。使用位置：通讯所有者发布快照。
  实现方法：复制成员数组并在会话缓存缺失时查询一条历史。写入时间：2026-12-05 00:55（补注）。}
 function TChatService.Chats: TArray<TChatInfo>;
@@ -395,6 +499,7 @@ var
   AIndex, AVisibleCount: Integer;
   AHistory: TArray<TChatMessage>;
   ALast: TChatMessage;
+  AMonitor: TGroupSecurity;
 begin
   Result := FChats.Values.ToArray;
   AVisibleCount := 0;
@@ -418,7 +523,10 @@ begin
     Result[AVisibleCount] := Result[AIndex];
     Result[AVisibleCount].Members := Copy(Result[AIndex].Members);
     Result[AVisibleCount].Recipients := nil;
+    if FGroupSecurity.TryGetValue(Result[AIndex].Id, AMonitor) then
+      Result[AVisibleCount].GroupSecurity := AMonitor.Summary;
     Result[AVisibleCount].LastMessage := ALast;
+    Result[AVisibleCount].LastIncomingSequence := LastIncoming(Result[AIndex].Id, ALast);
     Inc(AVisibleCount);
   end;
   SetLength(Result, AVisibleCount);
@@ -460,6 +568,7 @@ begin
   AChat.Hidden := True;
   SaveChat(AChat, True);
   FLastMessages.Remove(AChatId);
+  FLastIncoming.Remove(AChatId);
 end;
 
 {作用：生成私聊资料。使用位置：打开私聊及首次发送。
@@ -1025,6 +1134,7 @@ begin
   if AAdded then
   begin
     FLastMessages.Remove(AWrite.ChatId);
+    FLastIncoming.AddOrSetValue(AWrite.ChatId, -1);
     Inc(FVersion);
     if Assigned(FIncomingChatHandler) then
       FIncomingChatHandler(AWrite.ChatId);

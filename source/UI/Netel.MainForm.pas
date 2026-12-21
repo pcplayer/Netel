@@ -2595,6 +2595,8 @@ begin
   ARow.AvatarId := APeerId;
   ARow.HasAvatar := TryGetFriendProfile(APeerId, AProfile) and
     (AProfile.Encoded <> '');
+  if ARow.HasAvatar then
+    ARow.AvatarContent := AProfile.Encoded;
 end;
 
 {作用：生成会话列表行。使用位置：主窗体发布侧栏快照。
@@ -2608,6 +2610,7 @@ begin
   Result.Id := AChat.Id;
   Result.Caption := ChatTitle(AChat);
   Result.Pinned := AChat.Pinned;
+  Result.LastIncomingSequence := AChat.LastIncomingSequence;
   if AChat.Closed then
     Result.Caption := Result.Caption + '  · 已结束';
   if not AChat.IsGroup then
@@ -2801,8 +2804,11 @@ begin
     begin
       AUpdate.Text := AUpdate.Text + Format('  · %d 位成员', [Length(AChat.Members)]);
       if not AChat.Closed then
+      begin
+        AUpdate.GroupSecurity := AChat.GroupSecurity;
         AUpdate.GroupMembers := GroupMemberRows(AChat.Members, FContacts,
           FLocalProfile.PeerId, FLocalProfile.Name, DescribePeer);
+      end;
       for AMember in AChat.Members do
         AUpdate.Hint := AUpdate.Hint + DescribePeer(AMember) +
           PeerSecurityCaption(AMember) + sLineBreak;
