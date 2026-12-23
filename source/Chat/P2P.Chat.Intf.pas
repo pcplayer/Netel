@@ -15,6 +15,7 @@ type
     Pinned, Hidden: Boolean;
     Revision: Integer;
     Members: TArray<string>;
+    MemberHistory: TArray<string>;
     Recipients: TArray<string>;
     LastMessage: TChatMessage;
     LastIncomingSequence: Int64;

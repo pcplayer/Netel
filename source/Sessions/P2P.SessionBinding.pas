@@ -10,6 +10,7 @@ type
   public
     PeerId: string;
     ChatId: string;
+    RemoteChatEpoch: Int64;
     Id: UInt64;
     IsGroup: Boolean;
     IsFile: Boolean;

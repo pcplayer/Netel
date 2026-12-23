@@ -8,6 +8,10 @@ uses
 type
   TChatMessage = record
     Sequence: Int64;
+    Audience: Integer;
+    AuthorProof: string;
+    Epoch: Int64;
+    MemberId: Integer;
     MessageSeq: Int64;
     StoredAt: TDateTime;
     Id: string;
@@ -32,6 +36,15 @@ type
     procedure WriteState(const AKey, AValue: string);
     procedure DeleteChatHistory(const AChatId, AChatState: string);
     function NextMessageSequence: Int64;
+    function ChatEpoch(const AChat: string; AMember: Integer): Int64;
+    function SaveOutgoing(const AChat: string; var AMessage: TChatMessage;
+      const ASign: TFunc<TChatMessage, string>): Boolean;
+    function SyncPage(const AChat, AMode, ARanges: string; AAfter, AMax: Int64;
+      ALimit, AViewer: Integer; out ANext, AUpper: Int64): string;
+    function HasChatStreams(const AChat: string): Boolean;
+    function NeededRanges(const AChat, APage: string): TArray<string>;
+    function ImportPage(const AChat, ALocal, APage: string; const AMembers: TArray<string>;
+      const AValidate: TFunc<TChatMessage, Boolean>): Boolean;
     function AddMessage(const AChatId: string; const AMessage: TChatMessage): Boolean;
     function ReadIncomingSequences(const AChatId: string): TArray<TIncomingSequence>;
     function ReadHistory(const AChatId: string; ABefore: Int64;

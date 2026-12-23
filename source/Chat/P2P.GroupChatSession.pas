@@ -55,6 +55,10 @@ begin
   Result.AddPair('members', AItems);
   for AMember in AChat.Members do
     AItems.Add(AMember);
+  AItems := TJSONArray.Create;
+  Result.AddPair('memberHistory', AItems);
+  for AMember in AChat.MemberHistory do
+    AItems.Add(AMember);
   if AIncludeRecipients then
   begin
     Result.AddPair('pinned', TJSONBool.Create(AChat.Pinned));
@@ -94,6 +98,15 @@ begin
   end;
   if AChat.IsGroup and (not ValidId(AChat.Owner) or not HasMember(AChat.Members, AChat.Owner)) then
     Exit(False);
+  if AValue.TryGetValue<TJSONArray>('memberHistory', AAudience) then
+    for AItem in AAudience do
+    begin
+      if not ValidId(AItem.Value) then
+        Exit(False);
+      AChat.MemberHistory := AChat.MemberHistory + [AItem.Value];
+    end;
+  if Length(AChat.MemberHistory) = 0 then
+    AChat.MemberHistory := Copy(AChat.Members);
   AValue.TryGetValue<Boolean>('pinned', AChat.Pinned);
   AValue.TryGetValue<Boolean>('hidden', AChat.Hidden);
   if AValue.TryGetValue<TJSONArray>('recipients', AAudience) then
@@ -119,13 +132,24 @@ begin
   AHeader.ChatId := StringToGUID(AChat.Id);
   AHeader.OwnerId := StringToGUID(AChat.Owner);
   AHeader.Revision := AChat.Revision;
-  AHeader.Closed := Ord(AChat.Closed);
-  AHeader.MemberCount := Length(AChat.Members);
+  AHeader.Closed := $80;
+  if AChat.Closed then
+    AHeader.Closed := $81;
+  AHeader.MemberCount := Byte(Length(AChat.Members));
   ATitle := TEncoding.UTF8.GetBytes(AChat.Title);
-  SetLength(Result, SizeOf(AHeader) + AHeader.MemberCount * SizeOf(TGUID) + Length(ATitle));
+  SetLength(Result, SizeOf(AHeader) + Integer(AHeader.MemberCount) * SizeOf(TGUID) + Length(ATitle) +
+    SizeOf(Word) + Length(AChat.MemberHistory) * SizeOf(TGUID));
   Move(AHeader, Result[0], SizeOf(AHeader));
   AOffset := SizeOf(AHeader);
   for AMember in AChat.Members do
+  begin
+    AId := StringToGUID(AMember);
+    Move(AId, Result[AOffset], SizeOf(AId));
+    Inc(AOffset, SizeOf(AId));
+  end;
+  PWord(@Result[AOffset])^ := Length(AChat.MemberHistory);
+  Inc(AOffset, SizeOf(Word));
+  for AMember in AChat.MemberHistory do
   begin
     AId := StringToGUID(AMember);
     Move(AId, Result[AOffset], SizeOf(AId));
@@ -150,11 +174,20 @@ begin
     (APayload[0] <> Byte(Ord(GroupStateCommand))) then
     Exit(False);
   Move(APayload[0], AHeader, SizeOf(AHeader));
+  if AHeader.Closed < $80 then
+    Exit(False);
+  AHeader.Closed := AHeader.Closed and $7F;
   if (AHeader.Closed > 1) or
     (AHeader.Revision <= 0) or (AHeader.MemberCount < 1) or (AHeader.MemberCount > 12) then
     Exit(False);
   ATitleOffset := SizeOf(AHeader) + AHeader.MemberCount * SizeOf(TGUID);
-  if (Length(APayload) > ATitleOffset + 120) or
+  if Length(APayload) < ATitleOffset + SizeOf(Word) then
+    Exit(False);
+  AOffset := PWord(@APayload[ATitleOffset])^;
+  if (AOffset < 1) or (AOffset > 2048) then
+    Exit(False);
+  Inc(ATitleOffset, SizeOf(Word) + AOffset * SizeOf(TGUID));
+  if (Length(APayload) <= ATitleOffset) or (Length(APayload) > ATitleOffset + 120) or
     not TryReadUtf8(APayload, ATitleOffset, AChat.Title) then
     Exit(False);
   AOffset := SizeOf(AHeader);
@@ -167,7 +200,17 @@ begin
       Exit(False);
     AChat.Members := AChat.Members + [AMember];
   end;
-  if (GUIDToString(AHeader.OwnerId) <> AOwnerId) or
+  Inc(AOffset, SizeOf(Word));
+  while AOffset < ATitleOffset do
+  begin
+    Move(APayload[AOffset], AId, SizeOf(AId));
+    Inc(AOffset, SizeOf(AId));
+    AChat.MemberHistory := AChat.MemberHistory + [GUIDToString(AId)];
+  end;
+  for AMember in AChat.Members do
+    if not HasMember(AChat.MemberHistory, AMember) then
+      Exit(False);
+  if (AChat.MemberHistory[0] <> AOwnerId) or (GUIDToString(AHeader.OwnerId) <> AOwnerId) or
     not HasMember(AChat.Members, AOwnerId) then
     Exit(False);
   AChat.Id := GUIDToString(AHeader.ChatId);
@@ -191,6 +234,9 @@ begin
       Exit;
     if Length(AChat.Members) >= 12 then
       raise EArgumentOutOfRangeException.Create('A group can have at most 12 members');
+    if Length(AChat.MemberHistory) >= 2048 then
+      raise EArgumentOutOfRangeException.Create('Group member history limit');
+    AChat.MemberHistory := AChat.MemberHistory + [APeerId];
     AChat.Members := AChat.Members + [APeerId];
     if not HasMember(AChat.Recipients, APeerId) then
       AChat.Recipients := AChat.Recipients + [APeerId];

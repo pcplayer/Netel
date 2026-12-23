@@ -20,6 +20,7 @@ type
   TCommContext = record
     PeerId: string;
     ChatId: string;
+    ChatEpoch: Int64;
     IsGroup: Boolean;
     IsFile: Boolean;
     BeforeConnection, ViaRelay: Boolean;

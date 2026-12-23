@@ -35,6 +35,20 @@ type
     Content: TNetelContent;
     FormStyler: TDaisyFormStyler;
     TrayIcon: TTrayIcon;
+    TrayMenu: TPopupMenu;
+    TrayHeaderItem, TrayLine1Item, TrayOpenItem: TMenuItem;
+    TrayMessagesItem, TrayFilesItem, TrayLine2Item: TMenuItem;
+    TrayCopyItem, TrayFolderItem, TrayLine3Item: TMenuItem;
+    TrayWarningItem, TrayEndItem, TrayStopItem: TMenuItem;
+    TrayPauseItem, TrayVpnItem, TrayStatusItem: TMenuItem;
+    TrayDisconnectItem, TrayLine4Item, TrayConfigureItem: TMenuItem;
+    TrayAccessItem, TrayLine5Item, TraySettingsItem: TMenuItem;
+    TrayAboutItem, TrayLine6Item, TrayExitItem: TMenuItem;
+    TrayHeaderAction, TrayOpenAction, TrayMessagesAction: TAction;
+    TrayFilesAction, TrayCopyAction, TrayFolderAction: TAction;
+    TrayWarningAction, TrayPauseAction, TrayStatusAction: TAction;
+    TrayDisconnectAction, TrayConfigureAction, TrayAccessAction: TAction;
+    TraySettingsAction, TrayAboutAction, TrayExitAction: TAction;
     DesktopMenu: TPopupMenu;
     DesktopOfferItem, DesktopAssistItem, DesktopWatchItem, DesktopRequestItem,
     DesktopGroupOfferItem, DesktopGroupWatchItem,
@@ -49,6 +63,8 @@ type
     DesktopJpegOfferAction, DesktopJpegAssistAction, DesktopJpegWatchAction, DesktopJpegControlAction,
     DesktopJpegGroupAction, DesktopRdpAction, DesktopRdpStopAction: TAction;
     InviteAction, RemoveAction, LeaveAction, OpenTransfersWindowAction: TAction;
+    procedure TrayPopup(ASender: TObject);
+    procedure TrayExecute(ASender: TObject);
     procedure GroupVoiceClick(ASender: TObject);
     procedure ContactVoiceClick(ASender: TObject);
     procedure ContactVpnClick(ASender: TObject);
@@ -85,6 +101,8 @@ type
   private
     FWorker: TCommWorker;
     FSelectedPeerStatus: string;
+    FTrayVersion, FReceiveFolder, FTrayVpnPeer, FDesktopController: string;
+    FTrayPause: Boolean;
     FServices: TNetelOwnerServices; // 借用 Worker 持有的服务，只在通讯线程读取。
     FVoiceDialog: TNetelVoiceDialog;
     FVoiceBusy: Boolean;
@@ -153,6 +171,9 @@ type
     procedure QueueDesktopNotice(const ANotice: TDesktopNotice);
     procedure QueueRdpNotice(const ANotice: TRdpNotice);
     procedure SubmitVpnGrant(AAction: TVpnGrantAction; const ARow: TVpnGrantRow);
+    procedure RefreshTray(const AView: TCommView);
+    function ChooseTrayVpnPeer: string;
+    procedure RunVpnAction(ASender: TObject; const ATarget: string);
     procedure RefreshVpnActions;
     procedure QueueVpnParameters(const AParameters: TNetelVpnParameters);
     procedure SubmitVpn(AOperation: TVpnOperation; const APeer: string; const AOriginal: TSettingsSnapshot;
@@ -260,7 +281,7 @@ implementation
 
 uses
   System.SysUtils, System.StrUtils, System.DateUtils, System.UITypes, Vcl.Dialogs,
-  System.IOUtils, Netel.Vpn.Dialog, Netel.Voice.Windows,
+  System.IOUtils, Vcl.Clipbrd, Netel.Vpn.Dialog, Netel.Voice.Windows,
   Winapi.Windows, P2P.DirectChatSession, P2P.Json, P2P.FirebirdStore,
   P2P.SecureChannel, P2P.Protocol, Winapi.MultiMon, Daisy.Theme, Netel.Avatar,
   Netel.GroupPeerDialog, Netel.Desktop.DisplayDialog, P2P.Desktop.Displays, Winapi.ShellAPI;
@@ -424,6 +445,7 @@ var
   AOwner: ICommOwner;
 begin
   FCheckStartup := ACheckStartup;
+  FTrayVersion := AAppVersion;
   FRestoreSelection := not ACheckStartup;
   HandleNeeded;
   FServices := TNetelOwnerServices.Create(QueueDesktopNotice, QueueDesktopFrame,
@@ -510,6 +532,14 @@ end;
 {作用：处理右键选中的好友。使用位置：联系人 VPN 子菜单。
  实现方法：弹窗前固定身份和配置版本，只提交经过确认的命令。写入时间：2026-12-11 10:09。}
 procedure TP2PMainForm.ContactVpnClick(ASender: TObject);
+begin
+  if FSelectedFriendState = cfsConfirmed then
+    RunVpnAction(ASender, FSelectedPeer);
+end;
+
+{作用：执行指定好友的 VPN 操作。使用位置：联系人和托盘菜单。
+ 实现方法：固定目标后沿用现有授权查询和通讯线程校验。写入时间：2026-12-24 00:23。}
+procedure TP2PMainForm.RunVpnAction(ASender: TObject; const ATarget: string);
 var
   APeer, AName, AText: string;
   AParams: TNetelVpnParameters;
@@ -517,10 +547,9 @@ var
   AOperation: TVpnOperation;
   ADialog: TNetelVpnDialog;
 begin
-  if FClosing or FVpnPending or (FSelectedFriendState <> cfsConfirmed) or
-    (FSelectedPeer = '') or not Assigned(FWorker) then
+  APeer := ATarget;
+  if FClosing or FVpnPending or (APeer = '') or not Assigned(FWorker) then
     Exit;
-  APeer := FSelectedPeer;
   AName := PeerName(APeer, '');
   AParams := FVpnUi;
   if ASender = VpnStatusAction then
@@ -994,6 +1023,7 @@ begin
     dnStatus:
       begin
         FDesktopActiveGroup := AId;
+        FDesktopController := ANotice.Peer;
         FDesktopStatusText := ANotice.Text;
         if ANotice.Peer <> '' then
           FDesktopStatusText := FDesktopStatusText + '，控制者 ' + APeerName;
@@ -1817,6 +1847,196 @@ begin
     SetWindowPos(Handle, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE or SWP_NOSIZE);
     Content.PinButton.Variant := dvSuccess;
     Content.PinButton.Hint := '取消置顶';
+  end;
+end;
+
+{作用：汇总实例信息。使用位置：主线程收到通讯快照时。
+ 实现方法：只统计在线好友和活动传输，按完成时间定位入站目录。写入时间：2026-12-24 00:23。}
+procedure TP2PMainForm.RefreshTray(const AView: TCommView);
+var
+  AIndex, AOnline, ACount: Integer;
+  ATask: TFileTaskSnapshot;
+  ALast: TDateTime;
+  ATitle: string;
+begin
+  AOnline := 0;
+  for AIndex := 0 to High(AView.Contacts) do
+    if AView.Contacts[AIndex].Online and (AIndex < Length(AView.PeerLinks)) and
+      AView.PeerLinks[AIndex].IsFriend then
+      Inc(AOnline);
+  ACount := 0;
+  ALast := 0;
+  FReceiveFolder := '';
+  for ATask in AView.Files do
+  begin
+    if ATask.Status in [ftsTransferring, ftsResuming] then
+      Inc(ACount);
+    if not ATask.Outgoing and (ATask.Status = ftsComplete) and
+      (ATask.LocalPath <> '') and (ATask.FinishedAt >= ALast) then
+    begin
+      ALast := ATask.FinishedAt;
+      FReceiveFolder := ExtractFileDir(ATask.LocalPath);
+    end;
+  end;
+  ATitle := 'Netel';
+  if AView.LocalProfile.Name <> '' then
+    ATitle := ATitle + ' - ' + Copy(AView.LocalProfile.Name, 1, 64);
+  TrayIcon.Hint := Format('%s%s在线好友 %d · 传输任务 %d', [ATitle, sLineBreak, AOnline, ACount]);
+  TrayHeaderAction.Caption := '● ' + StringReplace(ATitle, '&', '&&', [rfReplaceAll]);
+  if ACount > 0 then
+    TrayFilesAction.Caption := Format('文件传输 (%d)', [ACount])
+  else
+    TrayFilesAction.Caption := '文件传输';
+end;
+
+{作用：准备托盘菜单。使用位置：右键弹出前。
+ 实现方法：固定当前连接和暂停方向，避免菜单打开期间反向操作。写入时间：2026-12-24 00:23。}
+procedure TP2PMainForm.TrayPopup(ASender: TObject);
+var
+  AReady, AVpnReady: Boolean;
+begin
+  AReady := CanSubmitUiCommand(False);
+  TrayMessagesAction.Enabled := AReady;
+  TrayFilesAction.Enabled := AReady;
+  TraySettingsAction.Enabled := AReady;
+  TrayCopyAction.Enabled := FLocalProfile.PeerId <> '';
+  TrayFolderAction.Enabled := FReceiveFolder <> '';
+  TrayWarningAction.Visible := FDesktopController <> '';
+  TrayEndItem.Visible := TrayWarningAction.Visible;
+  TrayStopItem.Visible := TrayWarningAction.Visible;
+  FTrayPause := not FDesktopPaused;
+  TrayPauseAction.Enabled := AReady and not FDesktopPausePending;
+  if FTrayPause then
+  begin
+    TrayPauseAction.Caption := '暂停本机远程访问';
+    TrayPauseAction.Hint := '暂停本机的 H.264、JPEG 和 RDP 远程访问';
+    if FDesktopHotKey then
+      TrayPauseAction.Caption := TrayPauseAction.Caption + #9'Ctrl+Alt+F12';
+  end
+  else
+  begin
+    TrayPauseAction.Caption := '恢复本机远程访问';
+    TrayPauseAction.Hint := '恢复按好友权限接受远程访问请求';
+  end;
+  FTrayVpnPeer := FVpnUi.PeerId;
+  AVpnReady := AReady and not FVpnPending and (FVpnUi.Port > 0);
+  TrayStatusAction.Enabled := AVpnReady;
+  TrayDisconnectAction.Enabled := AVpnReady and (FTrayVpnPeer <> '');
+  TrayConfigureAction.Enabled := AVpnReady and (FTrayVpnPeer = '') and (FLocalProfile.PeerId <> '');
+  TrayAccessAction.Enabled := AReady;
+end;
+
+{作用：选取 VPN 参数对应的好友。使用位置：托盘参数设置。
+ 实现方法：复制好友身份和名称供搜索，取消返回空串。写入时间：2026-12-24 00:23。}
+function TP2PMainForm.ChooseTrayVpnPeer: string;
+var
+  AIds, ALabels, ANames: TArray<string>;
+  AIndex, ACount: Integer;
+  ADialog: TNetelGroupPeerDialog;
+begin
+  Result := '';
+  ACount := 0;
+  SetLength(AIds, Length(FContacts));
+  for AIndex := 0 to High(FContacts) do
+    if FPeerLinks[AIndex].IsFriend then
+    begin
+      AIds[ACount] := FContacts[AIndex].Id;
+      Inc(ACount);
+    end;
+  if ACount = 0 then
+  begin
+    ShowMessage('请先添加好友，再设置 VPN 参数。');
+    Exit;
+  end;
+  SetLength(ALabels, ACount);
+  SetLength(ANames, ACount);
+  for AIndex := 0 to ACount - 1 do
+  begin
+    ANames[AIndex] := DescribePeer(AIds[AIndex]);
+    ALabels[AIndex] := ANames[AIndex] + ' · ' + AIds[AIndex];
+  end;
+  ADialog := TNetelGroupPeerDialog.Create(Self);
+  try
+    AIndex := ADialog.Choose('VPN 参数设置 · 选择好友', ALabels, ANames);
+    if AIndex >= 0 then
+      Result := AIds[AIndex];
+  finally
+    ADialog.Free;
+  end;
+end;
+
+{作用：执行托盘命令。使用位置：托盘菜单动作。
+ 实现方法：页面操作先恢复窗口，后台操作复用通讯命令和现有关闭流程。写入时间：2026-12-24 00:25。}
+procedure TP2PMainForm.TrayExecute(ASender: TObject);
+var
+  APeer, AFolder: string;
+begin
+  if FClosing then
+    Exit;
+  if ASender = TrayOpenAction then
+    RestoreFromTray(ASender)
+  else if ASender = TrayExitAction then
+    CloseWindow(ASender)
+  else if ASender = TrayCopyAction then
+  begin
+    if FLocalProfile.PeerId <> '' then
+      try
+        Clipboard.AsText := FLocalProfile.PeerId;
+      except
+        on AError: EClipboardException do
+          ShowMessage('无法复制本机 ID，请稍后重试。' + sLineBreak + AError.Message);
+      end;
+  end
+  else if ASender = TrayFolderAction then
+  begin
+    AFolder := FReceiveFolder;
+    if (AFolder = '') or not DirectoryExists(AFolder) or
+      (ShellExecute(Handle, 'open', PChar(AFolder), nil, nil, SW_SHOWNORMAL) <= 32) then
+      ShowMessage('无法打开文件接收目录，请检查目录是否存在或可访问。');
+  end
+  else if ASender = TrayAboutAction then
+    MessageDlg('Netel ' + FTrayVersion + sLineBreak +
+      '原创部分版权归相应权利人所有，采用 Apache License 2.0。' + sLineBreak +
+      'https://github.com/pcplayer/Netel', mtInformation, [mbOK], 0)
+  else if not CanSubmitUiCommand(True) then
+    Exit
+  else if ASender = TrayPauseAction then
+    SubmitDesktopPause(FTrayPause)
+  else if ASender = TrayStatusAction then
+  begin
+    if FVpnUi.PeerId = '' then
+      ShowMessage('VPN 未连接')
+    else
+      RunVpnAction(VpnStatusAction, FVpnUi.PeerId);
+  end
+  else if ASender = TrayDisconnectAction then
+  begin
+    if (FTrayVpnPeer <> '') and SameText(FTrayVpnPeer, FVpnUi.PeerId) then
+      RunVpnAction(VpnDisconnectAction, FTrayVpnPeer)
+    else
+      ShowMessage('VPN 状态已变化，请重新打开菜单。');
+  end
+  else if ASender = TrayConfigureAction then
+  begin
+    APeer := ChooseTrayVpnPeer;
+    if APeer = '' then
+      Exit;
+    if FVpnUi.PeerId = '' then
+      RunVpnAction(VpnConfigureAction, APeer)
+    else
+      ShowMessage('请先断开已有 VPN。');
+  end
+  else
+  begin
+    RestoreFromTray(ASender);
+    if ASender = TrayMessagesAction then
+      Navigate(ASender, NAV_MESSAGES)
+    else if ASender = TrayFilesAction then
+      ShowFileTransfers(ASender)
+    else if ASender = TraySettingsAction then
+      Navigate(ASender, NAV_TOOLS)
+    else if ASender = TrayAccessAction then
+      FToolsMenu.ChooseItem(TOOL_VPN_ACCESS);
   end;
 end;
 
@@ -3532,7 +3752,6 @@ begin
       AFailure: string;
       AHasException: Boolean;
     begin
-      ACount := 0;
       AHasException := False;
       try
         if AIsImage then
@@ -3544,7 +3763,7 @@ begin
         else
           ACount := ACore.Chat.SendDirectText(ADraftPeer, AText);
         if ACount = 0 then
-          AFailure := '当前没有可发送的联系人';
+          AFailure := '已保存在本机，等待对方上线同步';
       except
         on AError: Exception do
         begin
@@ -3574,15 +3793,15 @@ begin
           AResult.IsImage := AIsImage;
           AResult.IsVoice := AIsVoice;
           AResult.Sequence := ASequence;
-          AResult.Accepted := ACount > 0;
+          AResult.Accepted := not AHasException;
           AResult.Hint := AFailure;
           APin := ATarget;
           APin.Receive(APayload);
-          if FSelected = AId then
-            if AResult.Accepted then
-              FStatus.Caption := '消息已提交'
-            else if not AHasException then
-              FStatus.Caption := AFailure;
+          if (FSelected = AId) and AResult.Accepted then
+            if AFailure <> '' then
+              FStatus.Caption := AFailure
+            else
+              FStatus.Caption := '消息已提交';
         end);
     end);
 end;
@@ -3621,6 +3840,7 @@ begin
     Exit;
   end;
   ApplyLocalProfile(AView.LocalProfile);
+  RefreshTray(AView);
   if not Assigned(FUiState) and (FLocalProfile.PeerId <> '') then
     LoadUiState(AView.UiState);
   if Assigned(FSettingsPage) then

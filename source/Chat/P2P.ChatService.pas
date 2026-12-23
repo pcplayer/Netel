@@ -5,7 +5,7 @@ interface
 uses
   System.SysUtils, System.Generics.Collections, P2P.Chat.Intf, P2P.Storage.Intf,
   P2P.Connection.Intf, P2P.Session.Intf, P2P.Comm.Intf, P2P.Board.Data,
-  P2P.Peer.Intf, P2P.PeerList, P2P.GroupSecurity;
+  P2P.SessionManager, P2P.Peer.Intf, P2P.PeerList, P2P.GroupSecurity;
 
 type
   TSessionFriendConfirmed = procedure(const APeerId: string) of object;
@@ -22,6 +22,26 @@ type
       Message: TChatMessage;
       Data: ICommData;
     end;
+    TSyncRequest = record
+      Peer, Chat, Mode, Ranges, Fragment, Digest: string;
+      Cursor, Upper: Int64;
+      Proof: UInt64;
+      Revision: Integer;
+    end;
+  private
+    FSyncQueue: TQueue<TSyncRequest>;
+    FSync: TSyncRequest;
+    FSyncDeadline, FSyncPoll: UInt64;
+    FSyncId: Integer;
+    FSyncSession: TSessionManager;
+    FSignChat: TFunc<TBytes, string>;
+    FVerifyChat: TFunc<TBytes, string, string, Boolean>;
+    procedure PumpSync(ANow: UInt64);
+    function SyncAllowed(const APeer, AChat: string; AProof: UInt64; out AInfo: TChatInfo): Boolean;
+    procedure AnswerPull(const APeer: string; AProof: UInt64; const AText: string);
+    procedure AcceptPage(const AText: string);
+    function MemberNumber(const AChat: TChatInfo; const APeer: string): Integer;
+    function MemberList(const AChat: TChatInfo): TArray<string>;
   private
     FBoardQueue: TQueue<TPendingBoard>;
     FChatWrites: TQueue<TPendingChatWrite>;
@@ -125,6 +145,12 @@ type
     function GetReceiveInPin: ICommReceiver;
     property ReceiveInPin: ICommReceiver read GetReceiveInPin;
     property SendOutPin: ICommSender write FOutbound;
+    procedure SyncReady;
+    function LocalEpoch(const AChat: string): Int64;
+    function ChatRpc(const APeer: string; AProof: UInt64; const AText: string): Boolean;
+    property SyncSession: TSessionManager write FSyncSession;
+    property SignChat: TFunc<TBytes, string> write FSignChat;
+    property VerifyChat: TFunc<TBytes, string, string, Boolean> write FVerifyChat;
     property DataPool: ICommDataPool write FPool;
     procedure Receive(const AData: ICommData);
   end;
@@ -132,7 +158,7 @@ type
 implementation
 
 uses
-  System.JSON, System.NetEncoding, Winapi.Windows, P2P.Json, P2P.Protocol,
+  System.JSON, System.Hash, System.NetEncoding, Winapi.Windows, P2P.Json, P2P.Protocol,
   P2P.DirectChatSession, P2P.GroupChatSession, P2P.Peer;
 
 const
@@ -152,6 +178,10 @@ const
   FriendRejected = 2;
   FriendAcknowledged = 3;
   FriendMessageMaxBytes = 240;
+
+function VoiceSummary(const AVoice: TBytes): string; forward;
+
+{$I P2P.ChatSync.inc}
 
 { Purpose: Expose the chat receive input. Usage: Application wiring.
   Method: Return the service's existing receiver interface. }
@@ -229,6 +259,7 @@ begin
   FFriends := TDictionary<string, TFriendRequest>.Create;
   FPeers := APeers;
   FProfilePeers := TDictionary<string, IPeer>.Create;
+  FSyncQueue := TQueue<TSyncRequest>.Create;
   FBoardQueue := TQueue<TPendingBoard>.Create;
   FChatWrites := TQueue<TPendingChatWrite>.Create;
   Restore;
@@ -241,6 +272,7 @@ end;
   Method: Free dictionaries and let managed references finalize. }
 destructor TChatService.Destroy;
 begin
+  FSyncQueue.Free;
   FBoardQueue.Free;
   FChatWrites.Free;
   FProfilePeers.Free;
@@ -350,6 +382,8 @@ begin
   finally
     ARoot.Free;
   end;
+  if AChanged.IsGroup then
+    FSyncPoll := GetTickCount64 + 800;
   if AChanged.IsGroup and (AChanged.Closed or not FChats.TryGetValue(AChanged.Id, AChat) or
     (AChanged.Revision <> AChat.Revision)) then
   begin
@@ -424,6 +458,7 @@ begin
   RetryChatWrites;
   PumpBoard;
   ANow := GetTickCount64;
+  PumpSync(ANow);
   if (FLastSecurityPoll = 0) or (ANow - FLastSecurityPoll >= SECURITY_POLL_MS) then
   begin
     FLastSecurityPoll := ANow;
@@ -522,6 +557,7 @@ begin
       Continue;
     Result[AVisibleCount] := Result[AIndex];
     Result[AVisibleCount].Members := Copy(Result[AIndex].Members);
+    Result[AVisibleCount].MemberHistory := Copy(Result[AIndex].MemberHistory);
     Result[AVisibleCount].Recipients := nil;
     if FGroupSecurity.TryGetValue(Result[AIndex].Id, AMonitor) then
       Result[AVisibleCount].GroupSecurity := AMonitor.Summary;
@@ -600,6 +636,7 @@ begin
   AChat.IsGroup := True;
   AChat.Revision := 1;
   AChat.Members := [FId];
+  AChat.MemberHistory := [FId];
   SaveChat(AChat);
   Result := AChat.Id;
 end;
@@ -710,6 +747,14 @@ begin
   if not TGroupChatSession.DecodeState(APeerId, APayload, AChat) then
     Exit;
   AKnown := FChats.TryGetValue(AChat.Id, AOld);
+  if AKnown then
+  begin
+    if Length(AOld.MemberHistory) > Length(AChat.MemberHistory) then
+      Exit;
+    for var AHistoryIndex := 0 to High(AOld.MemberHistory) do
+      if AOld.MemberHistory[AHistoryIndex] <> AChat.MemberHistory[AHistoryIndex] then
+        Exit;
+  end;
   if AKnown and (not AOld.IsGroup or (AOld.Owner <> AChat.Owner) or
     (AOld.Revision >= AChat.Revision)) then
     Exit;
@@ -749,6 +794,8 @@ begin
   if AChanged then
     SaveContact(APeer);
   FContacts.AddOrSetValue(APeer.Id, APeer);
+  if APeer.Online and not APrevious.Online then
+    SyncReady;
   if APrevious.Online and not APeer.Online and Assigned(FOnPeerOffline) then
     FOnPeerOffline(APeer.Id);
   Inc(FVersion);
@@ -878,9 +925,23 @@ var
 begin
   if (AMessage.Kind = cmText) and (Trim(AMessage.Body) = '') then
     raise EArgumentException.Create('Chat text must not be empty');
-  AMessage.MessageSeq := FStore.NextMessageSequence;
+  AMessage.MemberId := MemberNumber(AChat, FId);
+  AMessage.Audience := Length(MemberList(AChat));
   AMessage.Sender := FId;
   AMessage.Outgoing := True;
+  if ANewChat then
+    SaveChat(AChat);
+  if FStore.SaveOutgoing(AChat.Id, AMessage,
+    {作用：签署群消息。使用位置：提交事务。实现方法：用分配后的代次和序号生成签名。写入时间：2026-12-23 22:44。}
+    function(ARow: TChatMessage): string
+    begin
+      Result := '';
+      if AChat.IsGroup and Assigned(FSignChat) then
+        Result := FSignChat(ChatProofBytes(AChat.Id, ARow));
+    end) then
+    FSessions.CloseChat(AChat.Id);
+  FLastMessages.Remove(AChat.Id);
+  Inc(FVersion);
   case AMessage.Kind of
     cmImage:
       APayload := EncodeChatMessage(AMessage.MessageSeq, cmImage, AMessage.ImageData);
@@ -889,25 +950,20 @@ begin
   else
     APayload := EncodeChatMessage(AMessage.MessageSeq, cmText, TEncoding.UTF8.GetBytes(AMessage.Body));
   end;
+  if AChat.IsGroup then
+    APayload := TBytes.Create(0, 254, Byte(AMessage.Audience), Byte(AMessage.Audience shr 8),
+      Byte(Length(AMessage.AuthorProof))) + TNetEncoding.Base64.DecodeStringToBytes(AMessage.AuthorProof) + APayload;
   ASize := Length(APayload);
   for APeerId in AChat.Members do
     if (APeerId <> FId) and
       FSessions.CanQueueText(APeerId, AChat.Id, ASize, True) then
       ATargets := ATargets + [APeerId];
-  if Length(ATargets) = 0 then
-    Exit(0);
-  if ANewChat then
-    SaveChat(AChat);
-  if not FStore.AddMessage(AChat.Id, AMessage) then
-    raise EInOutError.Create('Cannot record a new outgoing message');
-  FLastMessages.Remove(AChat.Id);
   for ATarget := 0 to High(ATargets) do
   begin
     APeerId := ATargets[ATarget];
     Submit(APeerId, AChat.Id, AChat.IsGroup, APayload, True);
   end;
   Result := Length(ATargets);
-  Inc(FVersion);
 end;
 
 {作用：登记画板操作回调。使用位置：通讯 Worker 初始化。
@@ -1044,6 +1100,29 @@ begin
     Exit;
   APayload := AData.CopyPayload;
   AMessage := Default(TChatMessage);
+  AMessage.Epoch := AContext.ChatEpoch;
+  AMessage.MemberId := MemberNumber(FChats[AContext.ChatId], AContext.PeerId);
+  AMessage.Audience := 2;
+  if AContext.IsGroup and (Length(APayload) > 5) and (APayload[0] = 0) and (APayload[1] = 254) then
+  begin
+    AMessage.Audience := APayload[2] + Integer(APayload[3]) * 256;
+    if (AMessage.Audience > Length(FChats[AContext.ChatId].MemberHistory)) or
+      (AMessage.Audience < MemberNumber(FChats[AContext.ChatId], FId)) or
+      (AMessage.Audience < AMessage.MemberId) or not (APayload[4] in [0, 88]) then
+      Exit;
+    AOffset := 5;
+    if APayload[4] = 88 then
+    begin
+      if Length(APayload) <= 69 then
+        Exit;
+      AMessage.AuthorProof := TNetEncoding.Base64String.EncodeBytesToString(Copy(APayload, 5, 64));
+      Inc(AOffset, 64);
+    end;
+    APayload := Copy(APayload, AOffset, Length(APayload) - AOffset);
+  end
+  else if AContext.IsGroup and ((Length(APayload) < 2) or (APayload[0] <> 0) or
+    (APayload[1] <> Byte(Ord(cmBoard)))) then
+    Exit;
   if not DecodeChatMessage(APayload, AMessage.MessageSeq, AMessage.Kind, AOffset) then
     Exit;
   if AMessage.Kind = cmBoard then

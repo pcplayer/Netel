@@ -1225,7 +1225,6 @@ begin
       AFailure: string;
       AHasException: Boolean;
     begin
-      ACount := 0;
       AHasException := False;
       try
         if AIsImage then
@@ -1235,7 +1234,7 @@ begin
         else
           ACount := ACore.Chat.SendDirectText(ADraftPeer, AText);
         if ACount = 0 then
-          AFailure := '当前没有可发送的联系人';
+          AFailure := '已保存在本机，等待对方上线同步';
       except
         on AError: Exception do
         begin
@@ -1264,15 +1263,15 @@ begin
           AResult.Text := AText;
           AResult.IsImage := AIsImage;
           AResult.Sequence := ASequence;
-          AResult.Accepted := ACount > 0;
+          AResult.Accepted := not AHasException;
           AResult.Hint := AFailure;
           APin := ATarget;
           APin.Receive(APayload);
-          if FSelected = AId then
-            if AResult.Accepted then
-              FStatus.Caption := '消息已提交'
-            else if not AHasException then
-              FStatus.Caption := AFailure;
+          if (FSelected = AId) and AResult.Accepted then
+            if AFailure <> '' then
+              FStatus.Caption := AFailure
+            else
+              FStatus.Caption := '消息已提交';
         end);
     end);
 end;

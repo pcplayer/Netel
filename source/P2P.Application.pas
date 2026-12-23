@@ -618,6 +618,35 @@ begin
 {$IFEND}
   FChatNode := TChatService.Create(AId, FStoreRef, FSessions, FPeers);
   FChatNode.OnReadGroupLink := FSessionNode.ReadGroupLink;
+  FChatNode.SyncSession := FSessionNode;
+  FSessionNode.OnPeerReady := QueueFriendProfile;
+  FSessionNode.ChatEpoch := FChatNode.LocalEpoch;
+  FSessionNode.ChatRpc := FChatNode.ChatRpc;
+  {作用：签名。使用位置：群聊保存。实现方法：复用本机身份并去掉编码换行。写入时间：2026-12-23 22:44。}
+  FChatNode.SignChat :=
+    function(AData: TBytes): string
+    begin
+      Result := '';
+      if SigningIdentity <> nil then
+        Result := SignSuperNode(AData).Replace(#13, '').Replace(#10, '');
+    end;
+  {作用：核验历史原作者。使用位置：组装聊天服务。实现方法：使用已绑定公钥。写入时间：2026-12-23 22:44。}
+  FChatNode.VerifyChat :=
+    function(AData: TBytes; AAuthor, AProof: string): Boolean
+    var
+      AKey: string;
+      AIdentity: TPeerPublicIdentity;
+    begin
+      if AAuthor = GUIDToString(FLocalId) then
+      begin
+        if not LocalIdentity(AIdentity) then
+          Exit(False);
+        AKey := AIdentity.KeyText;
+      end
+      else
+        AKey := ReadSecurityKey(AAuthor);
+      Result := (AKey <> '') and VerifySuperNode(AData, AKey, AProof);
+    end;
   FChat := FChatNode;
 
   // Shared services and control callbacks used independently of the data pins.
@@ -702,7 +731,6 @@ begin
     FProfileCalls := TObjectList<TProfileCall>.Create;
     FProfilePresence := TDictionary<string, string>.Create;
     FProfileNotices := TThreadedQueue<TProfileNotice>.Create(MAX_PROFILE_NOTICES, 0, 0);
-    FSessionNode.OnPeerReady := QueueFriendProfile;
     FChatNode.OnFriendConfirmed := QueueFriendProfile;
     FLocalPeer.ConfigureProfileNotices(
       function: TArray<string>
@@ -891,6 +919,7 @@ end;
  实现方法：沿用一次上线周期的拉取去重。写入时间：2026-12-04。}
 procedure TP2PApplication.QueueFriendProfile(const APeerId: string);
 begin
+  FChatNode.SyncReady;
   QueueProfileCall(APeerId, False, False);
 end;
 
@@ -3723,6 +3752,8 @@ begin
     FStack.HolePunch.OnRelayOffer := nil;
     FSessionNode.SendOutPin := nil;
     FSessionNode.ReceiveOutPin := nil;
+    FSessionNode.ChatRpc := nil;
+    FSessionNode.ChatEpoch := nil;
     FSessionNode.Application := nil;
     FSessionNode.FileReceiver := nil;
     FSessionNode.StableAdmission := nil;

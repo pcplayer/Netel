@@ -16,6 +16,7 @@ const
   VPN_DATAGRAM_CHANNEL: UInt64 = (UInt64(1) shl 61) + 4;
 
 type
+  TChatEpochLookup = function(const AChat: string): Int64 of object;
   TSessionDesktopReceiver = procedure(const APeerId: string;
     AProof: UInt64; AMedia: Boolean; const APayload: TBytes) of object;
   THolePunchPacketEvent = procedure(const AData: ICommData) of object;
@@ -68,6 +69,8 @@ type
     FDesktopReceiver: TSessionDesktopReceiver;
     FRdpReceiver: TSessionDesktopReceiver;
     FVpnControl: TSessionVpnControl;
+    FChatRpc: TSessionVpnControl;
+    FChatEpoch: TChatEpochLookup;
     FVoiceControl: TSessionVpnControl;
     FVpnTrace: TSessionSecurityTrace;
     FDatagramBindings: TList<TSessionDatagramBinding>;
@@ -128,7 +131,7 @@ type
       AProtectedDatagram: Boolean = False): ICommData;
     procedure SendControl(const APeerId: string; ACommand: TSessionCommand; AId: UInt64;
       const AChatId: string = ''; AIsGroup: Boolean = False);
-    procedure HandleOpen(const APeerId, AChatId: string; AId: UInt64; AIsGroup, AIsFile: Boolean);
+    procedure HandleOpen(const APeerId, AChatId: string; AId: UInt64; AIsGroup, AIsFile: Boolean; ARemoteEpoch: Int64);
     procedure TraceFileInvite(const AEvent, APeerId, ATransferId: string; AId: UInt64);
     procedure NotifyFileOpenFailure(ABinding: TSessionBinding; AReason: TFileSessionOpenFailure);
     function IsTracedFileOffer(const AData: ICommData): Boolean;
@@ -165,6 +168,8 @@ type
     property RdpReceiver: TSessionDesktopReceiver write FRdpReceiver;
     property VpnTrace: TSessionSecurityTrace write FVpnTrace;
     property VpnControl: TSessionVpnControl write FVpnControl;
+    property ChatRpc: TSessionVpnControl write FChatRpc;
+    property ChatEpoch: TChatEpochLookup write FChatEpoch;
     property VoiceControl: TSessionVpnControl write FVoiceControl;
     procedure BindDatagram(const APeerId: string; AChannel, AProof: UInt64;
       AReceiver: TSessionDatagramReceiver);
@@ -813,6 +818,7 @@ end;
 procedure TSessionManager.SendControl(const APeerId: string; ACommand: TSessionCommand;
   AId: UInt64; const AChatId: string; AIsGroup: Boolean);
 var
+  AEpoch: Int64;
   AHeader: TSessionOpenHeader;
   APayload: TBytes;
   AData: ICommData;
@@ -831,6 +837,12 @@ begin
   begin
     SetLength(APayload, SizeOf(AHeader.Control));
     Move(AHeader.Control, APayload[0], SizeOf(AHeader.Control));
+  end;
+  if Assigned(FChatEpoch) and (AChatId <> '') and (ACommand in [OpenCommand, OpenOkCommand]) then
+  begin
+    AEpoch := FChatEpoch(AChatId);
+    SetLength(APayload, Length(APayload) + SizeOf(AEpoch));
+    Move(AEpoch, APayload[Length(APayload) - SizeOf(AEpoch)], SizeOf(AEpoch));
   end;
   AData := FPool.Acquire;
   AContext := Default(TCommContext);
@@ -880,7 +892,7 @@ end;
  实现方法：核对绑定和业务会话并发送确认或拒绝。
  写入时间：2026-11-18 01:40（补注）。}
 procedure TSessionManager.HandleOpen(const APeerId, AChatId: string;
-  AId: UInt64; AIsGroup, AIsFile: Boolean);
+  AId: UInt64; AIsGroup, AIsFile: Boolean; ARemoteEpoch: Int64);
 var
   AAllowed: Boolean;
   AAdmission: IFileSessionAdmission;
@@ -919,6 +931,7 @@ begin
     ABinding.Id := AId;
     ABinding.IsGroup := AIsGroup;
     ABinding.IsFile := AIsFile;
+    ABinding.RemoteChatEpoch := ARemoteEpoch;
     ABinding.Opened := AAllowed;
     ABinding.Closed := not ABinding.Opened;
     TrackInboundChat(ABinding, ABinding.Opened);
@@ -926,7 +939,12 @@ begin
   if ABinding.Opened and not ABinding.Closed and (ABinding.ChatId = AChatId) and
     (ABinding.IsGroup = AIsGroup) and (ABinding.IsFile = AIsFile) then
   begin
-    SendControl(APeerId, OpenOkCommand, AId);
+    if ABinding.RemoteChatEpoch <> ARemoteEpoch then
+      Exit;
+    if AIsFile then
+      SendControl(APeerId, OpenOkCommand, AId)
+    else
+      SendControl(APeerId, OpenOkCommand, AId, AChatId);
     if AIsFile then
       TraceFileInvite('open_ok_attempt', APeerId, AChatId, AId);
   end
@@ -947,6 +965,7 @@ var
   APeerId: string;
   APayload: TBytes;
   AHeader: TSessionControlHeader;
+  ARemoteEpoch: Int64;
   AOpenHeader: TSessionOpenHeader;
   AId: UInt64;
   ABinding: TSessionBinding;
@@ -972,6 +991,19 @@ begin
   AId := AHeader.SessionId;
   if (AId = 0) or (AId >= (UInt64(1) shl 62)) then
     Exit;
+  ARemoteEpoch := 0;
+  if Assigned(FChatEpoch) and (((AHeader.Command = OpenCommand) and
+    (Length(APayload) = SizeOf(AOpenHeader) + 8)) or ((AHeader.Command = OpenOkCommand) and
+    (Length(APayload) = SizeOf(AHeader) + 8))) then
+  begin
+    Move(APayload[Length(APayload) - 8], ARemoteEpoch, 8);
+    SetLength(APayload, Length(APayload) - 8);
+  end;
+  if (AHeader.Command = OpenCommand) and Assigned(FChatEpoch) and (ARemoteEpoch = 0) then
+  begin
+    SendControl(APeerId, RejectCommand, AId);
+    Exit;
+  end;
   if AHeader.Command in [OpenCommand, OpenFileCommand] then
   begin
     if Length(APayload) <> SizeOf(AOpenHeader) then
@@ -980,7 +1012,7 @@ begin
     if (AOpenHeader.IsGroup <= 1) and
       ((AHeader.Command = OpenCommand) or (AOpenHeader.IsGroup = 0)) then
       HandleOpen(APeerId, GUIDToString(AOpenHeader.ChatId), AId,
-        AOpenHeader.IsGroup = 1, AHeader.Command = OpenFileCommand);
+        AOpenHeader.IsGroup = 1, AHeader.Command = OpenFileCommand, ARemoteEpoch);
     Exit;
   end;
   if (Length(APayload) <> SizeOf(AHeader)) or
@@ -998,6 +1030,11 @@ begin
     Exit;
   if (AHeader.Command = OpenOkCommand) and (ABinding.Attempts > 0) and not ABinding.Closed then
   begin
+    if Assigned(FChatEpoch) and (ABinding.IsFile <> (ARemoteEpoch = 0)) then
+      Exit;
+    if ABinding.Opened and (ABinding.RemoteChatEpoch <> ARemoteEpoch) then
+      Exit;
+    ABinding.RemoteChatEpoch := ARemoteEpoch;
     if ABinding.IsFile and not ABinding.Opened then
       TraceFileInvite('open_ok_received', APeerId, ABinding.ChatId, AId);
     ABinding.Opened := True;
@@ -1206,7 +1243,7 @@ var
   APreviousProof: UInt64;
   AText: string;
 begin
-  if not Assigned(FRpcReceiver) and not Assigned(FVpnControl) and not Assigned(FVoiceControl) then
+  if not Assigned(FRpcReceiver) and not Assigned(FVpnControl) and not Assigned(FVoiceControl) and not Assigned(FChatRpc) then
   begin
     Control(AData);
     Exit;
@@ -1226,6 +1263,10 @@ begin
   if (AKind = Byte(srkRequest)) and (ACount > RPC_HEADER_SIZE + RPC_MAX_TEXT_BYTES) then
     Exit;
   AText := TEncoding.UTF8.GetString(ABytes, RPC_HEADER_SIZE, ACount - RPC_HEADER_SIZE);
+  if Assigned(FChatRpc) and (ARpcProof <> 0) and
+    ((AKind = Byte(srkRequest)) = AText.StartsWith('{"jsonrpc":"2.0","method":"PullMessages"')) and
+    FChatRpc(AData.Context.PeerId, ARpcProof, AText) then
+    Exit;
   if (AKind = Byte(srkRequest)) and (ARpcProof <> 0) and Assigned(FVoiceControl) and
     FVoiceControl(AData.Context.PeerId, ARpcProof, AText) then
     Exit;
@@ -1566,6 +1607,7 @@ begin
   if (ABinding <> nil) and ABinding.Opened and not ABinding.Closed then
   begin
     AContext.ChatId := ABinding.ChatId;
+    AContext.ChatEpoch := ABinding.RemoteChatEpoch;
     AContext.IsGroup := ABinding.IsGroup;
     AContext.IsFile := ABinding.IsFile;
     AData.Context := AContext;
