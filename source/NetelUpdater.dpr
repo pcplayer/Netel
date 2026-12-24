@@ -115,6 +115,7 @@ procedure Run;
 var
   AParent, AEvent: THandle;
   ADigest, AFolder: string;
+  AClientBuild: Integer;
   APackage: TUpdatePackage;
   C: Char;
   ALock: TFileStream;
@@ -130,11 +131,14 @@ begin
     AParent := OpenProcess(SYNCHRONIZE, False, StrToInt(ParamStr(1)));
     Win32Check(AParent <> 0);
     try
+      AClientBuild := StrToInt(ParamStr(4));
+      if AClientBuild < 0 then
+        raise EArgumentException.Create('主程序 Build 无效');
       AFolder := UpdateFolder(ADigest);
       APackage := TUpdatePackage.Parse(TFile.ReadAllText(AFolder + 'ticket.txt',
-        TEncoding.UTF8), StrToInt(ParamStr(4)));
-      if (APackage.Digest <> ADigest) or (APackage.Build <= NETEL_BUILD_NUMBER) then
-        raise EArgumentException.Create('更新目标无效');
+        TEncoding.UTF8), AClientBuild);
+      if APackage.Digest <> ADigest then
+        raise EArgumentException.Create('更新包摘要与请求不一致');
       APackage.Image(AFolder);
       AEvent := OpenEvent(EVENT_MODIFY_STATE, False, PChar(ParamStr(2)));
       Win32Check(AEvent <> 0);
