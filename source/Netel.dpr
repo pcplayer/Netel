@@ -1,6 +1,9 @@
 ﻿program Netel;
 
 uses
+  Netel.UpdateHost in 'Netel.UpdateHost.pas',
+  Netel.UpdateClient in 'Netel.UpdateClient.pas',
+  Netel.Update in 'Netel.Update.pas',
   Netel.Startup in 'UI\Netel.Startup.pas',
   P2P.SingleInstance in 'UI\P2P.SingleInstance.pas',
   P2P.ErrorForm in 'UI\P2P.ErrorForm.pas' {ErrorForm},

@@ -329,6 +329,9 @@
         <DCCReference Include="Blog\P2P.Blog.Store.pas"/>
         <DCCReference Include="Blog\P2P.Blog.Service.pas"/>
         <DCCReference Include="Blog\P2P.Blog.Client.pas"/>
+        <DCCReference Include="Netel.UpdateHost.pas"/>
+        <DCCReference Include="Netel.UpdateClient.pas"/>
+        <DCCReference Include="Netel.Update.pas"/>
         <DCCReference Include="Rpc\P2P.SharedFiles.Intf.pas"/>
         <DCCReference Include="Rpc\P2P.SharedFiles.Service.pas"/>
         <DCCReference Include="FileTransfer\P2P.SharedFilePath.pas"/>

@@ -28,6 +28,8 @@ type
 
   ISharedFilesService = interface(IInvokable)
     ['{D90AEDC3-0B08-4ACE-8231-BEF21E42C347}']
+    function GetLatestVersion: string;
+    function RequestUpdate(const ADigest, ATransferId: string): Boolean;
     function SharedFolders(AOffset: Integer): TSharedEntries;
     function SharedFiles(const AShareId: string; AOffset: Integer;
       out AEntries: TSharedEntries): Boolean;

@@ -87,6 +87,12 @@ object P2PMainForm: TP2PMainForm
     object TraySettingsItem: TMenuItem
       Action = TraySettingsAction
     end
+    object TrayUpdateItem: TMenuItem
+      Action = TrayUpdateAction
+    end
+    object TrayPublishItem: TMenuItem
+      Action = TrayPublishAction
+    end
     object TrayAboutItem: TMenuItem
       Action = TrayAboutAction
     end
@@ -270,6 +276,14 @@ object P2PMainForm: TP2PMainForm
     object TraySettingsAction: TAction
       Caption = #35774#32622
       Hint = #25171#24320#35774#32622
+      OnExecute = TrayExecute
+    end
+    object TrayUpdateAction: TAction
+      Caption = #26816#26597#26356#26032
+      OnExecute = TrayExecute
+    end
+    object TrayPublishAction: TAction
+      Caption = #21457#24067#24403#21069#29256#26412
       OnExecute = TrayExecute
     end
     object TrayAboutAction: TAction

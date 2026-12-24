@@ -10,7 +10,7 @@ uses
   P2P.StableConnection.Intf, P2P.PeerDiscovery.Service, P2P.SharedFiles.Intf,
   P2P.SharedFiles.Service, P2P.Blog.Intf, P2P.Blog.Store, P2P.Blog.Service,
   P2P.Blog.Client, P2P.Identity, P2P.SecureChannel, P2P.SuperNode.Verification,
-  P2P.Peer.Intf, P2P.PeerList;
+  P2P.Peer.Intf, P2P.PeerList, Netel.Update, Netel.UpdateClient;
 
 type
   TPeerRowsReady = reference to procedure(const ARows: TArray<TStoredPeer>; const AError: string);
@@ -144,6 +144,8 @@ type
     FProfilePresence: TDictionary<string, string>;
     FSharedRequests: TThreadedQueue<TSharedDownload>;
     FShareSnapshot: TLocalShares;
+    FUpdates: TUpdateClient;
+    FPublisherChecked: Boolean;
     FSharedThread: TThread;
     FSharedDone: TShareQueryReady;
     FSharedRows: TSharedEntries;
@@ -183,6 +185,8 @@ type
     function QueueSharedDownload(const ARequest: TSharedDownload): Boolean;
     function CanReadFriendBlog(const APeerId: string; ARpcProof: UInt64): Boolean;
     function CreateShareService(const APeerId: string; ARpcProof: UInt64): IInterface;
+    function UpdateProof(const APeerId: string): UInt64;
+    procedure SendUpdate(const ARequest: TSharedDownload);
     procedure PumpSharedFiles;
     function ExchangeSharedQuery(const ARequest: string): string;
     procedure RunSharedQuery(const AQuery: TShareQuery; const ATransferId: string);
@@ -294,6 +298,10 @@ type
     property Blog: TBlogStore read FBlog;
     procedure SaveShare(const AShare: TLocalShare);
     procedure DeleteShare(const AShareId: string);
+    procedure CheckUpdates(const ADone: TUpdateDone);
+    function UpdateAuthorized(const ADigest: string): Boolean;
+    function CanPublishUpdate: Boolean;
+    procedure PublishUpdate;
     procedure BeginSharedQuery(const AQuery: TShareQuery; const ADone: TShareQueryReady);
     function ReadPeerRows: TArray<TStoredPeer>;
     procedure SavePeerEndpoint(const APeerId: TGUID; const AName: string;
@@ -1128,7 +1136,7 @@ end;
 function TP2PApplication.CreateShareService(const APeerId: string; ARpcProof: UInt64): IInterface;
 begin
   Result := TSharedFilesService.Create(ShareSnapshot, APeerId, ARpcProof,
-    (ARpcProof <> 0) and FChatNode.IsProfilePeer(APeerId), QueueSharedDownload);
+    (ARpcProof <> 0) and FChatNode.IsProfilePeer(APeerId), QueueSharedDownload, FAppVersion);
 end;
 
 {作用：把远端请求送给文件任务所有者。使用位置：下载 RPC。
@@ -1301,18 +1309,22 @@ var
 begin
   if not Assigned(FSharedRequests) then
     Exit;
-  if (FSharedRequests.PopItem(ARequest) = wrSignaled) and
-    FSessions.IsOnline(ARequest.PeerId) and
-    TSharedFilesService.FindAllowed(FShareSnapshot, ARequest.PeerId, ARequest.ShareId,
-      FSessionNode.MatchesRpcProof(ARequest.PeerId, ARequest.RpcProof) and
-      FChatNode.IsProfilePeer(ARequest.PeerId), AShare) and
-    (AShare.Folder = ARequest.Folder) then
-    try
-      FFileNode.SendSharedFile(ARequest.PeerId, AShare.Folder, ARequest.Name, ARequest.TransferId);
-    except
-      on E: EInvalidOpException do
-        LogConnection('share.send_rejected ' + ARequest.TransferId + ' ' + E.Message);
-    end;
+  if FSharedRequests.PopItem(ARequest) = wrSignaled then
+  begin
+    if ARequest.UpdateDigest <> '' then
+      SendUpdate(ARequest)
+    else if FSessions.IsOnline(ARequest.PeerId) and
+      TSharedFilesService.FindAllowed(FShareSnapshot, ARequest.PeerId, ARequest.ShareId,
+        FSessionNode.MatchesRpcProof(ARequest.PeerId, ARequest.RpcProof) and
+        FChatNode.IsProfilePeer(ARequest.PeerId), AShare) and
+      (AShare.Folder = ARequest.Folder) then
+      try
+        FFileNode.SendSharedFile(ARequest.PeerId, AShare.Folder, ARequest.Name, ARequest.TransferId);
+      except
+        on E: EInvalidOpException do
+          LogConnection('share.send_rejected ' + ARequest.TransferId + ' ' + E.Message);
+      end;
+  end;
   if Assigned(FSharedThread) and FSharedThread.Finished then
   begin
     FreeAndNil(FSharedThread);
@@ -2910,6 +2922,8 @@ begin
   FLocalPeer.PumpProfileNotices;
   PumpFriendProfiles;
   PumpSharedFiles;
+  if Assigned(FUpdates) then
+    FUpdates.Pump;
   if Assigned(FBlogServices) then
     FBlogServices.Pump(FBlog, CanReadFriendBlog);
   if Assigned(FBlogClient) then
@@ -3706,6 +3720,7 @@ begin
   FQueryThread.Free;
   FRelayObservationThread.Free;
   FDiscoveryThread.Free;
+  FUpdates.Free;
   FSharedThread.Free;
   FBlogClient.Free;
   if Assigned(FBlogServices) then
@@ -3818,6 +3833,84 @@ begin
   else
     FStack.AddLanCandidate(APeerId, AEndpoint);
   TrackPeerProbe(APeerId, AScope);
+end;
+
+{作用：识别升级好友。使用位置：查询、发送与安装前。实现方法：比对认证会话和当前好友公钥。写入时间：2026-12-24 17:45。}
+function TP2PApplication.UpdateProof(const APeerId: string): UInt64;
+var
+  AKey: string;
+begin
+  Result := 0;
+  if not FSessions.IsOnline(APeerId) then
+    Exit;
+  Result := FSessionNode.DesktopProof(APeerId, AKey);
+  if (Result <> 0) and (VerifiedFriendKey(APeerId) <> AKey) then
+    Result := 0;
+end;
+
+{作用：开始版本查询。使用位置：托盘菜单。实现方法：按首选编号调整好友顺序。写入时间：2026-12-24 17:45。}
+procedure TP2PApplication.CheckUpdates(const ADone: TUpdateDone);
+var
+  AList: TArray<string>;
+  APeer: TStoredPeer;
+  AId, APreferred: string;
+begin
+  if not Assigned(FFileNode) or not Assigned(FPeerListRpc) then
+    raise EInvalidOpException.Create('文件或 RPC 服务不可用');
+  APreferred := Settings.UpdatePeerId;
+  for APeer in ReadPeerRows do
+  begin
+    AId := GUIDToString(APeer.Id);
+    if not APeer.IsFriend or (APeer.PublicKey = '') or not FSessions.IsOnline(AId) then
+      Continue;
+    if SameText(AId, APreferred) then
+      AList := [AId] + AList
+    else
+      AList := AList + [AId];
+  end;
+  if not Assigned(FUpdates) then
+    FUpdates := TUpdateClient.Create(FPeerListRpc, FFileNode, UpdateProof);
+  FUpdates.Check(AList, ADone);
+end;
+
+{作用：复核安装来源。使用位置：用户确认后。实现方法：重新验证最近下载任务。写入时间：2026-12-24 17:45。}
+function TP2PApplication.UpdateAuthorized(const ADigest: string): Boolean;
+begin
+  Result := Assigned(FUpdates) and FUpdates.Authorized(ADigest);
+end;
+
+{作用：识别开发者。使用位置：托盘可见性。实现方法：只比较已加载的身份公钥。写入时间：2026-12-24 17:49。}
+function TP2PApplication.CanPublishUpdate: Boolean;
+begin
+  if not FPublisherChecked and (NETEL_BUILD_NUMBER > 0) then
+  begin
+    FPublisherChecked := True;
+    SigningIdentity;
+  end;
+  Result := (NETEL_BUILD_NUMBER > 0) and IsPublisher(FIdentity);
+end;
+
+{作用：发布当前程序。使用位置：本机开发者命令。实现方法：从本机身份签发当前构建。写入时间：2026-12-24 17:45。}
+procedure TP2PApplication.PublishUpdate;
+begin
+  TUpdatePackage.Publish(SigningIdentity, FAppVersion, UpdateRoot + NewId + '\');
+end;
+
+{作用：发送缓存包。使用位置：通讯线程共享队列。实现方法：复核签名与身份后只发送固定文件。写入时间：2026-12-24 17:45。}
+procedure TP2PApplication.SendUpdate(const ARequest: TSharedDownload);
+var
+  APackage: TUpdatePackage;
+begin
+  try
+    if (ARequest.RpcProof = 0) or (UpdateProof(ARequest.PeerId) <> ARequest.RpcProof) then
+      Exit;
+    APackage := TUpdatePackage.Parse(CachedTicket, 0);
+    if ARequest.UpdateDigest = APackage.Digest then
+      FFileNode.SendSharedFile(ARequest.PeerId, UpdateFolder(APackage.Digest), UpdateFile, ARequest.TransferId);
+  except
+    on E: Exception do
+      LogConnection('update.send_failed ' + E.Message);
+  end;
 end;
 
 end.

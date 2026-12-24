@@ -6,7 +6,7 @@ uses
   System.Classes, System.Types, Vcl.Forms, Vcl.StdCtrls, Vcl.ExtCtrls, Vcl.Graphics, P2P.Chat.Intf,
   P2P.Storage.Intf, P2P.Connection.Intf, Vcl.Controls, System.Generics.Collections, System.IniFiles,
   P2P.FileTransfers.Intf, P2P.FileTransferForm, P2P.CommWorker, P2P.StableForm,
-  Winapi.Messages, P2P.PeerDatabaseForm, P2P.Application, P2P.ConversationSidebar,
+  Netel.Update, Winapi.Messages, P2P.PeerDatabaseForm, P2P.Application, P2P.ConversationSidebar,
   P2P.ChatFrame, P2P.Comm.Intf, P2P.FriendRequestsFrame, Daisy.VCL.Dock, P2P.Settings,
   P2P.ErrorForm, Vcl.ActnList, P2P.SharedFilesForm, P2P.BoardFrame, P2P.BoardForm,
   P2P.Board.Data, Netel.Navigation, Netel.Content, Netel.ChatList, Netel.ContactList,
@@ -43,12 +43,12 @@ type
     TrayPauseItem, TrayVpnItem, TrayStatusItem: TMenuItem;
     TrayDisconnectItem, TrayLine4Item, TrayConfigureItem: TMenuItem;
     TrayAccessItem, TrayLine5Item, TraySettingsItem: TMenuItem;
-    TrayAboutItem, TrayLine6Item, TrayExitItem: TMenuItem;
+    TrayUpdateItem, TrayPublishItem, TrayAboutItem, TrayLine6Item, TrayExitItem: TMenuItem;
     TrayHeaderAction, TrayOpenAction, TrayMessagesAction: TAction;
     TrayFilesAction, TrayCopyAction, TrayFolderAction: TAction;
     TrayWarningAction, TrayPauseAction, TrayStatusAction: TAction;
     TrayDisconnectAction, TrayConfigureAction, TrayAccessAction: TAction;
-    TraySettingsAction, TrayAboutAction, TrayExitAction: TAction;
+    TrayUpdateAction, TrayPublishAction, TraySettingsAction, TrayAboutAction, TrayExitAction: TAction;
     DesktopMenu: TPopupMenu;
     DesktopOfferItem, DesktopAssistItem, DesktopWatchItem, DesktopRequestItem,
     DesktopGroupOfferItem, DesktopGroupWatchItem,
@@ -101,6 +101,8 @@ type
   private
     FWorker: TCommWorker;
     FSelectedPeerStatus: string;
+    FPendingUpdate: string;
+    FCheckingExit, FUpdateLaunched, FUpdateReady: Boolean;
     FTrayVersion, FReceiveFolder, FTrayVpnPeer, FDesktopController: string;
     FTrayPause: Boolean;
     FServices: TNetelOwnerServices; // 借用 Worker 持有的服务，只在通讯线程读取。
@@ -235,8 +237,12 @@ type
     procedure WMGetMinMaxInfo(var AMessage: TWMGetMinMaxInfo); message WM_GETMINMAXINFO;
     procedure WMSize(var AMessage: TWMSize); message WM_SIZE;
   protected
+    function CloseQuery: Boolean; override;
     procedure CreateParams(var AParams: TCreateParams); override;
   private
+    procedure RunUpdate(APublish: Boolean);
+    procedure UpdateResult(const APackage: TUpdatePackage; const AMessage: string);
+    procedure InstallUpdate(ARestart: Boolean);
     function ChooseGroupPeer(AInvite: Boolean): string;
     function SelectedPeer: string;
     function DescribePeer(const AId: string): string;
@@ -281,7 +287,7 @@ implementation
 
 uses
   System.SysUtils, System.StrUtils, System.DateUtils, System.UITypes, Vcl.Dialogs,
-  System.IOUtils, Vcl.Clipbrd, Netel.Vpn.Dialog, Netel.Voice.Windows,
+  Netel.UpdateHost, System.IOUtils, Vcl.Clipbrd, Netel.Vpn.Dialog, Netel.Voice.Windows,
   Winapi.Windows, P2P.DirectChatSession, P2P.Json, P2P.FirebirdStore,
   P2P.SecureChannel, P2P.Protocol, Winapi.MultiMon, Daisy.Theme, Netel.Avatar,
   Netel.GroupPeerDialog, Netel.Desktop.DisplayDialog, P2P.Desktop.Displays, Winapi.ShellAPI;
@@ -1994,6 +2000,8 @@ begin
       (ShellExecute(Handle, 'open', PChar(AFolder), nil, nil, SW_SHOWNORMAL) <= 32) then
       ShowMessage('无法打开文件接收目录，请检查目录是否存在或可访问。');
   end
+  else if (ASender = TrayUpdateAction) or (ASender = TrayPublishAction) then
+    RunUpdate(ASender = TrayPublishAction)
   else if ASender = TrayAboutAction then
     MessageDlg('Netel ' + FTrayVersion + sLineBreak +
       '原创部分版权归相应权利人所有，采用 Apache License 2.0。' + sLineBreak +
@@ -3841,6 +3849,12 @@ begin
   end;
   ApplyLocalProfile(AView.LocalProfile);
   RefreshTray(AView);
+  if not FUpdateReady then
+  begin
+    FUpdateReady := True;
+    SignalUpdateReady;
+  end;
+  TrayPublishAction.Visible := AView.CanPublishUpdate;
   if not Assigned(FUiState) and (FLocalProfile.PeerId <> '') then
     LoadUiState(AView.UiState);
   if Assigned(FSettingsPage) then
@@ -4087,6 +4101,132 @@ begin
     FTransfersPage.Refresh;
   if (FFileForm <> nil) and FFileForm.Visible then
     FFileForm.Refresh;
+end;
+
+{作用：提交升级操作。使用位置：托盘。实现方法：由通讯所有者查询或确认后发布。写入时间：2026-12-24 17:49。}
+procedure TP2PMainForm.RunUpdate(APublish: Boolean);
+begin
+  if not CanSubmitUiCommand(True) or FCheckingExit then
+    Exit;
+  if APublish and (MessageDlg('用本机 Netel 身份签名并向可信好友发布当前版本？',
+    mtConfirmation, [mbYes, mbNo], 0) <> mrYes) then
+    Exit;
+  FWorker.Submit(
+    {作用：提交任务。使用位置：通讯线程。实现方法：按用户选择分派。写入时间：2026-12-24 17:49。}
+    procedure(const ACore: TP2PApplication)
+    begin
+      try
+        if APublish then
+        begin
+          ACore.PublishUpdate;
+          UpdateResult(Default(TUpdatePackage), '当前版本已签名，可供可信好友下载');
+        end
+        else
+          ACore.CheckUpdates(UpdateResult);
+      except
+        on E: Exception do
+          UpdateResult(Default(TUpdatePackage), E.Message);
+      end;
+    end);
+  TrayUpdateAction.Enabled := False;
+  TrayPublishAction.Enabled := False;
+  TrayUpdateAction.Caption := '正在处理更新…';
+end;
+
+{作用：交付升级结果。使用位置：通讯回调。实现方法：复制结果并切回界面线程。写入时间：2026-12-24 17:49。}
+procedure TP2PMainForm.UpdateResult(const APackage: TUpdatePackage; const AMessage: string);
+var
+  ACopy: TUpdatePackage;
+  AText: string;
+begin
+  ACopy := APackage;
+  AText := AMessage;
+  TThread.Queue(FWorker,
+    {作用：选择安装时机。使用位置：主线程。实现方法：只处理已验证的包。写入时间：2026-12-24 17:49。}
+    procedure
+    var
+      AChoice: Integer;
+    begin
+      if FClosing then
+        Exit;
+      TrayUpdateAction.Enabled := True;
+      TrayPublishAction.Enabled := True;
+      TrayUpdateAction.Caption := '检查更新';
+      if AText <> '' then
+      begin
+        ShowMessage(AText);
+        Exit;
+      end;
+      AChoice := MessageDlg(Format('Netel %s (Build %d) 已下载并验证。现在重启升级？',
+        [ACopy.Version, ACopy.Build]) + sLineBreak + '选择“否”将在退出时安装，选择“取消”保留当前版本。',
+        mtConfirmation, [mbYes, mbNo, mbCancel], 0);
+      FPendingUpdate := '';
+      if AChoice in [mrYes, mrNo] then
+        FPendingUpdate := ACopy.Digest;
+      if AChoice = mrYes then
+        InstallUpdate(True);
+    end);
+end;
+
+{作用：安装前检查。使用位置：立即或延迟退出。实现方法：复核来源，升级器接管后才关闭。写入时间：2026-12-24 17:49。}
+procedure TP2PMainForm.InstallUpdate(ARestart: Boolean);
+var
+  ADigest: string;
+begin
+  ADigest := FPendingUpdate;
+  FWorker.Submit(
+    {作用：检查来源。使用位置：通讯线程。实现方法：核对最近的下载授权。写入时间：2026-12-24 17:49。}
+    procedure(const ACore: TP2PApplication)
+    var
+      AAllowed: Boolean;
+    begin
+      AAllowed := False;
+      try
+        AAllowed := ACore.UpdateAuthorized(ADigest);
+      except
+        on E: Exception do
+          OutputDebugString(PChar(E.Message));
+      end;
+      TThread.Queue(FWorker,
+        {作用：交接进程。使用位置：VCL。实现方法：失败时保留当前程序。写入时间：2026-12-24 17:49。}
+        procedure
+        begin
+          FCheckingExit := False;
+          FPendingUpdate := '';
+          if FClosing then
+            Exit;
+          if not AAllowed then
+          begin
+            ShowMessage('升级来源认证已失效，已取消安装。');
+            if not ARestart then
+              Close;
+            Exit;
+          end;
+          try
+            LaunchUpdater(ADigest, ARestart);
+          except
+            on E: Exception do
+            begin
+              ShowMessage(E.Message);
+              Exit;
+            end;
+          end;
+          FUpdateLaunched := True;
+          Close;
+        end);
+    end);
+  FCheckingExit := True;
+end;
+
+{作用：延迟升级。使用位置：正常退出。实现方法：授权未返回时暂停关闭。写入时间：2026-12-24 17:49。}
+function TP2PMainForm.CloseQuery: Boolean;
+begin
+  Result := inherited CloseQuery;
+  if not Result or FUpdateLaunched then
+    Exit;
+  if (FPendingUpdate <> '') and not FCheckingExit then
+    InstallUpdate(False);
+  Result := not FCheckingExit;
 end;
 
 end.

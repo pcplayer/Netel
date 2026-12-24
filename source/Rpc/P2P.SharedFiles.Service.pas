@@ -9,6 +9,7 @@ type
   TSharedDownload = record
     PeerId, ShareId, Name, TransferId, Folder: string;
     RpcProof: UInt64;
+    UpdateDigest: string;
   end;
 
   TQueueSharedDownload = reference to function(const ARequest: TSharedDownload): Boolean;
@@ -19,12 +20,15 @@ type
     FPeerId: string;
     FRpcProof: UInt64;
     FVerifiedFriend: Boolean;
+    FVersion: string;
     FQueue: TQueueSharedDownload;
   public
     constructor Create(const AShares: TLocalShares; const APeerId: string;
-      ARpcProof: UInt64; AVerifiedFriend: Boolean; const AQueue: TQueueSharedDownload);
+      ARpcProof: UInt64; AVerifiedFriend: Boolean; const AQueue: TQueueSharedDownload; const AVersion: string = '');
     class function FindAllowed(const AShares: TLocalShares; const APeerId, AShareId: string;
       AVerifiedFriend: Boolean; out AShare: TLocalShare): Boolean; static;
+    function GetLatestVersion: string;
+    function RequestUpdate(const ADigest, ATransferId: string): Boolean;
     function SharedFolders(AOffset: Integer): TSharedEntries;
     function SharedFiles(const AShareId: string; AOffset: Integer;
       out AEntries: TSharedEntries): Boolean;
@@ -35,12 +39,12 @@ implementation
 
 uses
   System.Generics.Collections, System.Generics.Defaults, Winapi.Windows,
-  P2P.Json, P2P.SharedFilePath;
+  P2P.Json, P2P.SharedFilePath, Netel.Update;
 
 {作用：创建本次 RPC 专用服务。使用位置：RPC 池工厂。
  实现方法：保存只读快照、会话来源和下载队列入口。写入时间：2026-12-01 10:00。}
 constructor TSharedFilesService.Create(const AShares: TLocalShares; const APeerId: string;
-  ARpcProof: UInt64; AVerifiedFriend: Boolean; const AQueue: TQueueSharedDownload);
+  ARpcProof: UInt64; AVerifiedFriend: Boolean; const AQueue: TQueueSharedDownload; const AVersion: string = '');
 begin
   inherited Create;
   FShares := AShares;
@@ -48,6 +52,7 @@ begin
   FRpcProof := ARpcProof;
   FVerifiedFriend := AVerifiedFriend;
   FQueue := AQueue;
+  FVersion := AVersion;
 end;
 
 {作用：定位来源 Peer 有权访问的共享。使用位置：列表、请求和任务提交。
@@ -205,6 +210,43 @@ begin
   ARequest.Folder := AShare.Folder;
   ARequest.Name := AName;
   ARequest.TransferId := GUIDToString(StringToGUID(ATransferId));
+  Result := FQueue(ARequest);
+end;
+
+{作用：报告运行版本和可转发清单。使用位置：共享 RPC。实现方法：仅对已认证好友返回。写入时间：2026-12-24 17:38。}
+function TSharedFilesService.GetLatestVersion: string;
+var
+  APackage: TUpdatePackage;
+  ATicket: string;
+begin
+  Result := '';
+  if not FVerifiedFriend or (FRpcProof = 0) or (FVersion = '') then
+    Exit;
+  Result := FVersion + ';' + IntToStr(NETEL_BUILD_NUMBER) + ';';
+  ATicket := CachedTicket;
+  if ATicket = '' then
+    Exit;
+  APackage := TUpdatePackage.Parse(ATicket, 0);
+  if FileExists(UpdateFolder(APackage.Digest) + UpdateFile) then
+    Result := Result + ATicket;
+end;
+
+{作用：受理升级下载。使用位置：共享 RPC。实现方法：固定包摘要和传输标识，发送前再次授权。写入时间：2026-12-24 17:38。}
+function TSharedFilesService.RequestUpdate(const ADigest, ATransferId: string): Boolean;
+var
+  ARequest: TSharedDownload;
+  APackage: TUpdatePackage;
+begin
+  Result := False;
+  if not FVerifiedFriend or (FRpcProof = 0) or not ValidId(ATransferId) or (FVersion = '') then
+    Exit;
+  APackage := TUpdatePackage.Parse(CachedTicket, 0);
+  if APackage.Digest <> ADigest then
+    Exit;
+  ARequest.PeerId := FPeerId;
+  ARequest.RpcProof := FRpcProof;
+  ARequest.TransferId := GUIDToString(StringToGUID(ATransferId));
+  ARequest.UpdateDigest := ADigest;
   Result := FQueue(ARequest);
 end;
 

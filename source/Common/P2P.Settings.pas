@@ -51,7 +51,7 @@ type
   TAppSettings = class(TBaseConfig)
   private type
     TTextSetting = (
-      stRelaySource, stRelayPeer, stDiscoveryServerIP, stName, stSlogan, stPeerId, stIP,
+      stRelaySource, stRelayPeer, stUpdatePeerId, stDiscoveryServerIP, stName, stSlogan, stPeerId, stIP,
       stNetelVpnPeer, stNetelVpnLocalIp, stNetelVpnPeerIp, stDatabasePath, stFirebirdLibrary,
       stChatIncomingBubbleVariant, stChatOutgoingBubbleVariant, stDesktopH264RateMode);
     TNumberSetting = (
@@ -137,6 +137,9 @@ type
       read GetText write SetText;
     [ConfigProperty('显式中继路由的对端观察端点，格式为 IPv4:端口，须与 RelaySource 一起填写或一起留空')]
     property RelayPeer: string index Ord(stRelayPeer)
+      read GetText write SetText;
+    [ConfigProperty('升级首选好友 PeerId，留空时查询所有已认证在线好友')]
+    property UpdatePeerId: string index Ord(stUpdatePeerId)
       read GetText write SetText;
     [ConfigProperty('是否启用 Peer 列表功能')]
     property WanHeartbeatSeconds: Integer index Ord(siWanHeartbeatSeconds)
@@ -643,6 +646,10 @@ begin
   if (AValues.Text[stPeerId] <> '') and
     (not ValidId(AValues.Text[stPeerId]) or (AValues.Text[stPeerId] = GUIDToString(TGUID.Empty))) then
     raise EArgumentException.Create('PeerId 须为有效的非零 GUID，可留空以在下次启动时生成');
+  AValues.Text[stUpdatePeerId] := UpperCase(Trim(AValues.Text[stUpdatePeerId]));
+  if (AValues.Text[stUpdatePeerId] <> '') and
+    (not ValidId(AValues.Text[stUpdatePeerId]) or (AValues.Text[stUpdatePeerId] = GUIDToString(TGUID.Empty))) then
+    raise EArgumentException.Create('UpdatePeerId 须为有效的非零好友 GUID 或留空');
   AValues.Text[stName] := Trim(AValues.Text[stName]);
   AValues.Text[stSlogan] := Trim(AValues.Text[stSlogan]);
   AValues.Text[stIP] := Trim(AValues.Text[stIP]);

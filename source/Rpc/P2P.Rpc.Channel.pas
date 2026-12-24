@@ -66,6 +66,7 @@ type
     TPending = class(TEvent)
       PeerId: string;
       Response: string;
+      RequiredProof: UInt64;
     end;
   private
     FSession: TSessionManager;
@@ -91,7 +92,7 @@ type
     procedure Stop;
     procedure WaitForServerStop;
     function ExchangeWith(const APeerId, ARequest: string;
-      ATimeout: Cardinal = RPC_TIMEOUT_MS): string;
+      ATimeout: Cardinal = RPC_TIMEOUT_MS; AProof: UInt64 = 0): string;
     function CreateProxy<T: IInterface>: T;
   end;
 
@@ -471,7 +472,7 @@ end;
 {作用：向指定 Peer 发起 RPC。使用位置：同通道上的独立调用线程。
  实现方法：等待项保存目标 GUID，按调用的时限在锁外发送与等待。写入时间：2026-11-25 17:00。}
 function TP2PRpcChannel.ExchangeWith(const APeerId, ARequest: string;
-  ATimeout: Cardinal): string;
+  ATimeout: Cardinal; AProof: UInt64): string;
 var
   AId: Integer;
   AWait: TPending;
@@ -481,6 +482,7 @@ begin
   AWait := TPending.Create(nil, True, False, '');
   try
     AWait.PeerId := APeerId;
+    AWait.RequiredProof := AProof;
     TMonitor.Enter(FPending);
     try
       if FStopping then
@@ -490,7 +492,7 @@ begin
       TMonitor.Exit(FPending);
     end;
     try
-      FSession.SendRpc(APeerId, srkRequest, ARequest);
+      FSession.SendRpc(APeerId, srkRequest, ARequest, AProof);
       if AWait.WaitFor(ATimeout) <> wrSignaled then
         raise EInvalidOpException.Create('RPC response timed out');
       TMonitor.Enter(FPending);
@@ -535,7 +537,8 @@ begin
   TMonitor.Enter(FPending);
   try
     if not FStopping and FPending.TryGetValue(AId, AWait) and
-      SameText(APeerId, AWait.PeerId) and (AWait.Response = '') then
+      SameText(APeerId, AWait.PeerId) and (AWait.Response = '') and
+      ((AWait.RequiredProof = 0) or (AWait.RequiredProof = FSession.InboundRpcProof)) then
     begin
       AWait.Response := AText;
       AWait.SetEvent;

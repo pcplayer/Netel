@@ -12,7 +12,8 @@ type
   TFileRemovalState = (frsPending, frsArchived);
 
   TExpectedDownload = record
-    PeerId, Name, Path: string;
+    PeerId, Name, Path, Digest: string;
+    ExpectedSize: Int64;
     Expires: UInt64;
   end;
 
@@ -108,7 +109,8 @@ type
     function Snapshot: TArray<TFileTaskSnapshot>;
     procedure SendFile(const APeerId, APath: string);
     procedure SendSharedFile(const APeerId, AFolder, AName, AId: string);
-    procedure ExpectDownload(const APeerId, AName, APath, AId: string);
+    procedure ExpectDownload(const APeerId, AName, APath, AId: string;
+      const ADigest: string = ''; ASize: Int64 = 0);
     procedure CancelDownload(const AId: string);
     procedure Accept(const AId, APath: string; AAllowOverwrite: Boolean = False);
     procedure Decline(const AId: string);
@@ -743,7 +745,8 @@ end;
 {作用：登记用户已选定的下载保存路径。使用位置：发起下载 RPC 前。
  实现方法：用唯一传输编号保留来源和文件名，并清理过期登记。
  写入时间：2026-12-01 10:00。}
-procedure TFileTransfers.ExpectDownload(const APeerId, AName, APath, AId: string);
+procedure TFileTransfers.ExpectDownload(const APeerId, AName, APath, AId: string;
+  const ADigest: string; ASize: Int64);
 var
   AIdItem: string;
   AExpected: TExpectedDownload;
@@ -759,6 +762,8 @@ begin
   AExpected.PeerId := APeerId;
   AExpected.Name := AName;
   AExpected.Path := ExpandFileName(APath);
+  AExpected.Digest := ADigest;
+  AExpected.ExpectedSize := ASize;
   AExpected.Expires := ANow + 600000;
   FExpected.Add(AId, AExpected);
 end;
@@ -1516,9 +1521,17 @@ begin
     Exit;
   if ATask = nil then
   begin
+    var OfferDigestText := '';
+    if FExpected.TryGetValue(AData.Context.ChatId, AExpected) and (AExpected.Digest <> '') then
+    begin
+      SetLength(OfferDigestText, SizeOf(AOffer.Digest) * 2);
+      BinToHex(PByte(@AOffer.Digest), PChar(OfferDigestText), SizeOf(AOffer.Digest));
+    end;
     if FExpected.TryGetValue(AData.Context.ChatId, AExpected) and
       (AExpected.Expires > GetTickCount64) and
-      (AName <> AExpected.Name) then
+      ((AName <> AExpected.Name) or (AExpected.PeerId <> AData.Context.PeerId) or
+      ((AExpected.Digest <> '') and ((AOffer.FileSize <> AExpected.ExpectedSize) or
+      not SameText(AExpected.Digest, OfferDigestText)))) then
       Exit;
     ATask := TFileTask.Create;
     ATask.View.Id := AData.Context.ChatId;

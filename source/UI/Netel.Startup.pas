@@ -7,7 +7,7 @@ procedure RunNetel(const AVersion: string);
 implementation
 
 uses
-  System.SysUtils, Winapi.Windows, Vcl.Forms, Netel.MainForm, P2P.Settings, P2P.SingleInstance;
+  System.SysUtils, Winapi.Windows, Vcl.Forms, Netel.UpdateHost, Netel.MainForm, P2P.Settings, P2P.SingleInstance;
 
 {作用：报告启动检查失败。使用位置：隔离启动验证。
  实现方法：将 UTF-8 错误写入测试进程的标准错误。写入时间：2026-12-20 20:23。}
@@ -70,6 +70,8 @@ begin
     AConfig := '';
   end;
   try
+    if not ACheckStartup then
+      RegisterUpdateInstance;
     NetelSettings.PrepareNetelConfig(AConfig);
     AInstance := TP2PSingleInstance.Create(NetelSettings.ResolvedDatabasePath, not ACheckStartup);
     try

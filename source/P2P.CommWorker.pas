@@ -10,6 +10,7 @@ uses
 type
   TCommView = record
     LocalProfile: TPeerProfile;
+    CanPublishUpdate: Boolean;
     UiState: string;
     FriendProfiles: TArray<TPeerProfile>;
     ProfileVersion: UInt64;
@@ -480,6 +481,7 @@ var
   AIndex: Integer;
 begin
   AView.LocalProfile := ACore.LocalProfile;
+  AView.CanPublishUpdate := ACore.CanPublishUpdate;
   AView.UiState := FInitialUiState;
   AView.ProfileVersion := ACore.ProfileVersion;
   if AView.ProfileVersion <> FView.ProfileVersion then
