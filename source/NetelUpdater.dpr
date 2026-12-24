@@ -1,8 +1,11 @@
 ﻿program NetelUpdater;
 
+{$R NetelUpdaterIcon.res}
+
 uses
   Winapi.Windows, System.SysUtils, System.Classes, System.IOUtils,
   P2P.Identity in 'Common\P2P.Identity.pas',
+  Netel.UpdateWindow in 'Netel.UpdateWindow.pas',
   Netel.Update in 'Netel.Update.pas';
 
 {作用：记录升级结果。使用位置：安装和恢复。实现方法：追加到本程序更新区。写入时间：2026-12-24 17:34。}
@@ -53,6 +56,7 @@ begin
   AHandles[0] := CreateEvent(nil, True, False, PChar(AReady));
   Win32Check(AHandles[0] <> 0);
   try
+    UpdateStatus('正在安装 Netel，更新中…');
     AImage := APackage.Image(AFolder);
     AGuard := TFileStream.Create(UpdateRoot + 'active.lock', fmOpenReadWrite or fmShareExclusive);
     try
@@ -84,9 +88,10 @@ begin
     end;
     try
       Win32Check(Winapi.Windows.SetEnvironmentVariable('NETEL_READY', PChar(AReady)));
+      UpdateStatus('更新已安装，正在启动 Netel…');
       AHandles[1] := StartClient(AExe);
       try
-        AResult := WaitForMultipleObjects(2, @AHandles[0], False, 60000);
+        AResult := WaitForUpdate(AHandles, 60000);
         if AResult = WAIT_OBJECT_0 + 1 then
           raise EInvalidOpException.Create('新版未完成启动');
         if AResult <> WAIT_OBJECT_0 then
@@ -100,6 +105,7 @@ begin
       end;
     except
       Winapi.Windows.SetEnvironmentVariable('NETEL_READY', nil);
+      UpdateStatus('新版启动失败，正在恢复原版本…');
       Win32Check(ReplaceFile(PChar(AExe), PChar(ABackup), nil, 0, nil, nil));
       Report('Rolled back');
       CloseHandle(StartClient(AExe));
@@ -143,11 +149,12 @@ begin
       AEvent := OpenEvent(EVENT_MODIFY_STATE, False, PChar(ParamStr(2)));
       Win32Check(AEvent <> 0);
       try
+        ShowUpdateWindow;
         Win32Check(SetEvent(AEvent));
       finally
         CloseHandle(AEvent);
       end;
-      if WaitForSingleObject(AParent, 90000) <> WAIT_OBJECT_0 then
+      if WaitForUpdate([AParent], 90000) <> WAIT_OBJECT_0 then
         raise EInvalidOpException.Create('旧进程未退出，已取消安装');
     finally
       CloseHandle(AParent);
@@ -160,7 +167,11 @@ end;
 
 begin
   try
-    Run;
+    try
+      Run;
+    finally
+      CloseUpdateWindow;
+    end;
   except
     on E: Exception do
     begin
