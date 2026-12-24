@@ -23,14 +23,7 @@ To discover peers across networks, run a Netel discovery node on a Windows host 
 
 Use a Windows Delphi/RAD Studio installation with the Win64 compiler, VCL, Indy, and FireDAC support for Firebird. For Netel, place [DaisyUI for Delphi](https://github.com/antonydanby/DaisyUI) and [Markdown4D](https://github.com/GDKsoftware/Markdown4D) under `deps/DaisyUI` and `deps/Markdown4D`. Each directory should contain the dependency’s `Source` folder.
 
-From the repository root, run the following in a PowerShell session with `dcc64` available:
-
-```powershell
-.\Build-Netel.ps1
-.\Build-NetelV.ps1
-```
-
-The scripts produce `build/NetelWin64/Netel.exe` and `build/NetelVWin64/NetelV.exe`, respectively. The project entry points are [Netel.dproj](source/Netel.dproj) and [NetelV.dpr](source/Vpn/NetelV.dpr). See the [build guide](docs/BUILD.en.md) for custom dependency paths and the [NetelV guide](docs/Netel-VPN-Guide.en.md) for VPN setup.
+Open [Netel.dproj](source/Netel.dproj) and [NetelUpdater.dproj](source/NetelUpdater.dproj) in Delphi and build each for Windows 64-bit. For VPN, build [NetelV.dproj](source/Vpn/NetelV.dproj). See the [build guide](docs/BUILD.en.md) and [VPN guide](docs/Netel-VPN-Guide.en.md).
 
 ## License
 

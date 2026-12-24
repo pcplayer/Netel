@@ -1,6 +1,11 @@
 ﻿program NetelUpdater;
 
+{$IFDEF NETEL_PROJECT_RES}
+{$R *.res}
+{$R NetelUpdaterDialog.res}
+{$ELSE}
 {$R NetelUpdaterIcon.res}
+{$ENDIF}
 
 uses
   Winapi.Windows, System.SysUtils, System.Classes, System.IOUtils,

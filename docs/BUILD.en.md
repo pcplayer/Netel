@@ -5,26 +5,20 @@
 ## Tools and Dependencies
 
 - Use Windows x64 and Delphi 10 or later (RAD Studio) with the Win64 compiler, VCL, Indy, and the FireDAC driver for Firebird.
-- Obtain the source for [DaisyUI for Delphi](https://github.com/antonydanby/DaisyUI) and [Markdown4D](https://github.com/GDKsoftware/Markdown4D). Put them in `deps/DaisyUI` and `deps/Markdown4D` respectively, with the `Source` folder directly inside each directory. Use the script parameters or the corresponding environment variables to specify other locations.
-- The repository includes the mORMot 2 subset used by both projects under `source/ThirdParty/mORMot2`. NetelV builds without DaisyUI or Markdown4D.
-- To run Netel, install the Firebird 5 x64 embedded runtime alongside it. NetelV requires signed AMD64 `wintun.dll` for virtual network adapter functionality. See the [user guide](Netel-User-Guide.en.md) for downloads and directory layout.
+- Obtain the source for [DaisyUI for Delphi](https://github.com/antonydanby/DaisyUI) and [Markdown4D](https://github.com/GDKsoftware/Markdown4D). Put them in `deps/DaisyUI` and `deps/Markdown4D` respectively, with the `Source` folder directly inside each directory.
+- The projects include the required mORMot 2 sources. NetelUpdater and NetelV do not need DaisyUI or Markdown4D.
 
-From the repository root, run these commands in a PowerShell session configured for Delphi builds.
+## Build in Delphi
 
-~~~powershell
-.\Build-Netel.ps1
-.\Build-NetelV.ps1
-~~~
+Open each project in RAD Studio, select Windows 64-bit and choose Project → Build. For custom dependency locations, adjust the project search path.
 
-For custom dependency locations, pass the paths on the command line.
+| Project | Output |
+| --- | --- |
+| [Netel](../source/Netel.dproj) | `build/NetelWin64/Netel.exe` |
+| [NetelUpdater](../source/NetelUpdater.dproj) | `build/NetelWin64/NetelUpdater.exe` |
+| [Optional VPN](../source/Vpn/NetelV.dproj) | `build/NetelVWin64/NetelV.exe` |
 
-~~~powershell
-.\Build-Netel.ps1 -DaisyUIRoot 'D:\deps\DaisyUI' -Markdown4DRoot 'D:\deps\Markdown4D'
-~~~
-
-Both scripts accept `-Compiler` with the absolute path to `dcc64.exe`. Their outputs are `build/NetelWin64/Netel.exe` and `build/NetelVWin64/NetelV.exe`.
-
-You can also open [Netel.dproj](../source/Netel.dproj) in RAD Studio and select the Windows 64-bit platform. The NetelV command-line entry point is [NetelV.dpr](../source/Vpn/NetelV.dpr).
+Keep the updater beside the client. To use your own Netel public key, set `PublisherKey` in [Netel.Update.pas](../source/Netel.Update.pas) and rebuild both projects. Netel requires the Firebird 5 x64 embedded runtime. VPN requires a signed AMD64 `wintun.dll`. See the [user guide](Netel-User-Guide.en.md).
 
 ## Verify the Build
 

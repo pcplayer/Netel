@@ -1,4 +1,4 @@
-﻿# Netel
+# Netel
 
 [English](README.md) · 简体中文
 
@@ -25,14 +25,7 @@ Netel 是面向 Windows 的点对点通讯客户端，支持聊天、文件传�
 
 在 Windows 上使用带有 Win64 编译器、VCL、Indy 和 FireDAC Firebird 驱动的 Delphi/RAD Studio。构建 Netel 时，将 [DaisyUI for Delphi](https://github.com/antonydanby/DaisyUI) 和 [Markdown4D](https://github.com/GDKsoftware/Markdown4D) 分别放在 `deps/DaisyUI` 和 `deps/Markdown4D`。两个目录下都应直接包含对应的 `Source` 文件夹。
 
-在可以调用 `dcc64` 的 PowerShell 中，从仓库根目录执行：
-
-```powershell
-.\Build-Netel.ps1
-.\Build-NetelV.ps1
-```
-
-产物分别为 `build/NetelWin64/Netel.exe` 和 `build/NetelVWin64/NetelV.exe`。工程入口见 [Netel.dproj](source/Netel.dproj) 和 [NetelV.dpr](source/Vpn/NetelV.dpr)。自定义依赖路径见[构建说明](docs/构建说明.md)，VPN 配置见 [NetelV 使用指南](docs/Netel%20VPN%20使用指南.md)。
+用 Delphi IDE 分别打开 [Netel.dproj](source/Netel.dproj) 和 [NetelUpdater.dproj](source/NetelUpdater.dproj)，选择 Windows 64-bit 并构建。需要 VPN 时再构建 [NetelV.dproj](source/Vpn/NetelV.dproj)。详见[构建说明](docs/构建说明.md)和 [VPN 使用指南](docs/Netel%20VPN%20使用指南.md)。
 
 ## 许可证
 

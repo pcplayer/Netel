@@ -172,7 +172,11 @@ uses
   P2P.Application in 'P2P.Application.pas',
   P2P.ConnectionReliable.Intf in 'Stable\P2P.ConnectionReliable.Intf.pas';
 
+{$IFDEF NETEL_PROJECT_RES}
+{$R *.res}
+{$ELSE}
 {$R NetelIcon.res}
+{$ENDIF}
 
 const
   NETEL_VERSION = '1.0.6';

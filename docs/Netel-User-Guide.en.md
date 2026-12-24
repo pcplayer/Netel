@@ -36,6 +36,12 @@ Add these optional files only for the features you use.
 
 ### 2.2 Upgrade
 
+For peer updates, place `NetelUpdater.exe` beside `Netel.exe`. Right-click the Netel tray icon and select **Check for updates**. Both peers must authenticate each other with their Netel public keys. The client verifies the developer signature before offering to restart now or install on exit. A verified package can be shared with authenticated friends even before installation.
+
+**Publish current version** appears only on a numbered build when the active identity matches the built-in developer public key. It signs the local release for peers to request.
+
+For a manual upgrade, follow these steps.
+
 1. Exit Netel. If you use the VPN, disconnect the tunnel before exiting NetelV.
 2. Back up `Netel.txt`, `Netel.fdb`, and any transferred files you want to keep. For a custom database location, check `DatabasePath`.
 3. Replace `Netel.exe`. If you use the VPN, update both endpoints to the matching `NetelV.exe`.

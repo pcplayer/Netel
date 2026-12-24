@@ -1,7 +1,11 @@
 ﻿program NetelV;
 
 {$APPTYPE GUI}
+{$IFDEF NETEL_PROJECT_RES}
+{$R *.res}
+{$ELSE}
 {$R NetelVIcon.res}
+{$ENDIF}
 
 uses
   Vcl.Forms,

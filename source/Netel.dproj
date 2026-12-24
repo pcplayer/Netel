@@ -3,7 +3,7 @@
         <ProjectGuid>{428A9E2B-8B69-4C71-AB46-5F44B3729DC1}</ProjectGuid>
         <MainSource>Netel.dpr</MainSource>
         <Base>True</Base>
-        <Config Condition="'$(Config)'==''">Debug</Config>
+        <Config Condition="'$(Config)'==''">Release</Config>
         <ProjectName Condition="'$(ProjectName)'==''">Netel</ProjectName>
         <TargetedPlatforms>693379</TargetedPlatforms>
         <AppType>Application</AppType>
@@ -100,6 +100,8 @@
         <DCC_S>false</DCC_S>
         <DCC_ImageBase>00400000</DCC_ImageBase>
         <SanitizedProjectName>Netel</SanitizedProjectName>
+        <Icon_MainIcon>Netel-AppIcon.ico</Icon_MainIcon>
+        <DCC_Define>NETEL_PROJECT_RES;$(DCC_Define)</DCC_Define>
         <DaisyUIRoot Condition="'$(DaisyUIRoot)'==''">..\deps\DaisyUI</DaisyUIRoot>
         <Markdown4DRoot Condition="'$(Markdown4DRoot)'==''">..\deps\Markdown4D</Markdown4DRoot>
         <DCC_UnitSearchPath>ThirdParty\mORMot2\src\core;ThirdParty\mORMot2\src\crypt;$(DaisyUIRoot)\Source\Common;$(DaisyUIRoot)\Source\VCL;$(Markdown4DRoot)\Source\Core;$(Markdown4DRoot)\Source\Layout;$(Markdown4DRoot)\Source\Vcl;$(DCC_UnitSearchPath)</DCC_UnitSearchPath>
@@ -190,24 +192,41 @@
             <Form>StableForm</Form>
             <FormType>dfm</FormType>
         </DCCReference>
-        <DCCReference Include="UI\P2P.FileTransferForm.pas">
-            <Form>FileTransferForm</Form>
+        <DCCReference Include="UI\P2P.FileTransferTaskFrame.pas">
+            <Form>FileTransferTaskFrame</Form>
             <FormType>dfm</FormType>
+            <DesignClass>TFrame</DesignClass>
         </DCCReference>
         <DCCReference Include="UI\P2P.FileTransferFrame.pas">
             <Form>FileTransferFrame</Form>
             <FormType>dfm</FormType>
             <DesignClass>TFrame</DesignClass>
         </DCCReference>
-        <DCCReference Include="UI\P2P.FileTransferTaskFrame.pas">
-            <Form>FileTransferTaskFrame</Form>
+        <DCCReference Include="UI\P2P.FileTransferForm.pas">
+            <Form>FileTransferForm</Form>
             <FormType>dfm</FormType>
-            <DesignClass>TFrame</DesignClass>
+        </DCCReference>
+        <DCCReference Include="UI\P2P.HistoryList.pas"/>
+        <DCCReference Include="UI\P2P.PeerDatabaseForm.pas">
+            <Form>PeerDatabaseForm</Form>
+            <FormType>dfm</FormType>
         </DCCReference>
         <DCCReference Include="UI\P2P.ConversationSidebar.pas">
             <Form>ConversationSidebar</Form>
             <FormType>dfm</FormType>
             <DesignClass>TFrame</DesignClass>
+        </DCCReference>
+        <DCCReference Include="UI\P2P.ChatFrame.pas">
+            <Form>ChatFrame</Form>
+            <FormType>dfm</FormType>
+            <DesignClass>TFrame</DesignClass>
+        </DCCReference>
+        <DCCReference Include="UI\P2P.ChatImageForm.pas">
+            <Form>ChatImageForm</Form>
+            <FormType>dfm</FormType>
+        </DCCReference>
+        <DCCReference Include="UI\P2P.ScreenCaptureForm.pas">
+            <Form>ScreenCaptureForm</Form>
         </DCCReference>
         <DCCReference Include="UI\P2P.BoardFrame.pas">
             <Form>BoardFrame</Form>
@@ -218,27 +237,18 @@
             <Form>BoardForm</Form>
             <FormType>dfm</FormType>
         </DCCReference>
-        <DCCReference Include="UI\P2P.ScreenCaptureForm.pas">
-            <Form>ScreenCaptureForm</Form>
-        </DCCReference>
-        <DCCReference Include="UI\P2P.ChatImageForm.pas">
-            <Form>ChatImageForm</Form>
-            <FormType>dfm</FormType>
-        </DCCReference>
-        <DCCReference Include="UI\P2P.ChatFrame.pas">
-            <Form>ChatFrame</Form>
-            <FormType>dfm</FormType>
-            <DesignClass>TFrame</DesignClass>
-        </DCCReference>
-        <DCCReference Include="UI\P2P.HistoryList.pas"/>
-        <DCCReference Include="UI\P2P.PeerDatabaseForm.pas">
-            <Form>PeerDatabaseForm</Form>
-            <FormType>dfm</FormType>
-        </DCCReference>
         <DCCReference Include="UI\P2P.FriendRequestsFrame.pas">
             <Form>FriendRequestsFrame</Form>
             <FormType>dfm</FormType>
             <DesignClass>TFrame</DesignClass>
+        </DCCReference>
+        <DCCReference Include="UI\P2P.SharedFilesFrame.pas">
+            <Form>SharedFilesFrame</Form>
+            <DesignClass>TFrame</DesignClass>
+        </DCCReference>
+        <DCCReference Include="UI\P2P.SharedFilesForm.pas">
+            <Form>SharedFilesForm</Form>
+            <DesignClass>TForm</DesignClass>
         </DCCReference>
         <DCCReference Include="UI\P2P.BlogReaderFrame.pas">
             <Form>BlogReaderFrame</Form>
@@ -265,40 +275,135 @@
             <Form>IdentityForm</Form>
             <FormType>dfm</FormType>
         </DCCReference>
-        <DCCReference Include="UI\P2P.SharedFilesFrame.pas">
-            <Form>SharedFilesFrame</Form>
+        <DCCReference Include="UI\Netel.Navigation.pas">
+            <Form>NetelNavigation</Form>
             <DesignClass>TFrame</DesignClass>
         </DCCReference>
-        <DCCReference Include="UI\P2P.SharedFilesForm.pas">
-            <Form>SharedFilesForm</Form>
-            <DesignClass>TForm</DesignClass>
-        </DCCReference>
-        <DCCReference Include="UI\Netel.Navigation.pas"><Form>NetelNavigation</Form><DesignClass>TFrame</DesignClass></DCCReference>
         <DCCReference Include="UI\Netel.Avatar.pas"/>
-        <DCCReference Include="UI\Netel.Content.pas"><Form>NetelContent</Form><DesignClass>TFrame</DesignClass></DCCReference>
-        <DCCReference Include="UI\Netel.ModuleMenu.pas"><Form>NetelModuleMenu</Form><DesignClass>TFrame</DesignClass></DCCReference>
-        <DCCReference Include="UI\Netel.ContactPage.pas"><Form>NetelContactPage</Form><DesignClass>TFrame</DesignClass></DCCReference>
-        <DCCReference Include="UI\Netel.PeerSpeedFrame.pas"><Form>NetelPeerSpeedFrame</Form><DesignClass>TFrame</DesignClass></DCCReference>
+        <DCCReference Include="UI\Netel.Content.pas">
+            <Form>NetelContent</Form>
+            <DesignClass>TFrame</DesignClass>
+        </DCCReference>
+        <DCCReference Include="UI\Netel.ModuleMenu.pas">
+            <Form>NetelModuleMenu</Form>
+            <DesignClass>TFrame</DesignClass>
+        </DCCReference>
+        <DCCReference Include="UI\Netel.ContactPage.pas">
+            <Form>NetelContactPage</Form>
+            <DesignClass>TFrame</DesignClass>
+        </DCCReference>
+        <DCCReference Include="UI\Netel.PeerSpeedFrame.pas">
+            <Form>NetelPeerSpeedFrame</Form>
+            <DesignClass>TFrame</DesignClass>
+        </DCCReference>
         <DCCReference Include="Netel.PeerSpeed.Intf.pas"/>
         <DCCReference Include="Netel.PeerSpeed.Service.pas"/>
-        <DCCReference Include="UI\Netel.SettingsPage.pas"><Form>NetelSettingsPage</Form><DesignClass>TFrame</DesignClass></DCCReference>
-        <DCCReference Include="UI\Netel.SharesPage.pas"><Form>NetelSharesPage</Form><DesignClass>TFrame</DesignClass></DCCReference>
-        <DCCReference Include="UI\Netel.IdentityPage.pas"><Form>NetelIdentityPage</Form><DesignClass>TFrame</DesignClass></DCCReference>
-        <DCCReference Include="UI\Netel.StablePage.pas"><Form>NetelStablePage</Form><DesignClass>TFrame</DesignClass></DCCReference>
-        <DCCReference Include="UI\Netel.PeerDatabasePage.pas"><Form>NetelPeerDatabasePage</Form><DesignClass>TFrame</DesignClass></DCCReference>
-        <DCCReference Include="UI\Netel.TransfersPage.pas"><Form>NetelTransfersPage</Form><DesignClass>TFrame</DesignClass></DCCReference>
-        <DCCReference Include="UI\Netel.SidebarRows.pas" />
-        <DCCReference Include="UI\Netel.ChatList.pas"><Form>NetelChatList</Form><DesignClass>TFrame</DesignClass></DCCReference>
-        <DCCReference Include="UI\Netel.ContactList.pas"><Form>NetelContactList</Form><DesignClass>TFrame</DesignClass></DCCReference>
-        <DCCReference Include="UI\Netel.BlogMenu.pas"><Form>NetelBlogMenu</Form><DesignClass>TFrame</DesignClass></DCCReference>
-        <DCCReference Include="UI\Netel.ToolsMenu.pas"><Form>NetelToolsMenu</Form><DesignClass>TFrame</DesignClass></DCCReference>
-        <DCCReference Include="UI\Netel.Desktop.MouseFilter.pas"/>
-        <DCCReference Include="UI\Netel.Desktop.AccessPage.pas"><Form>NetelDesktopAccessPage</Form><DesignClass>TFrame</DesignClass></DCCReference>
-        <DCCReference Include="Netel.OwnerServices.pas"/>
+        <DCCReference Include="UI\Netel.SettingsPage.pas">
+            <Form>NetelSettingsPage</Form>
+            <DesignClass>TFrame</DesignClass>
+        </DCCReference>
+        <DCCReference Include="UI\Netel.SharesPage.pas">
+            <Form>NetelSharesPage</Form>
+            <DesignClass>TFrame</DesignClass>
+        </DCCReference>
+        <DCCReference Include="UI\Netel.IdentityPage.pas">
+            <Form>NetelIdentityPage</Form>
+            <DesignClass>TFrame</DesignClass>
+        </DCCReference>
+        <DCCReference Include="UI\Netel.StablePage.pas">
+            <Form>NetelStablePage</Form>
+            <DesignClass>TFrame</DesignClass>
+        </DCCReference>
+        <DCCReference Include="UI\Netel.PeerDatabasePage.pas">
+            <Form>NetelPeerDatabasePage</Form>
+            <DesignClass>TFrame</DesignClass>
+        </DCCReference>
+        <DCCReference Include="UI\Netel.TransfersPage.pas">
+            <Form>NetelTransfersPage</Form>
+            <DesignClass>TFrame</DesignClass>
+        </DCCReference>
+        <DCCReference Include="UI\Netel.SidebarRows.pas"/>
+        <DCCReference Include="UI\Netel.ChatList.pas">
+            <Form>NetelChatList</Form>
+            <DesignClass>TFrame</DesignClass>
+        </DCCReference>
+        <DCCReference Include="UI\Netel.ContactList.pas">
+            <Form>NetelContactList</Form>
+            <DesignClass>TFrame</DesignClass>
+        </DCCReference>
+        <DCCReference Include="UI\Netel.BlogMenu.pas">
+            <Form>NetelBlogMenu</Form>
+            <DesignClass>TFrame</DesignClass>
+        </DCCReference>
+        <DCCReference Include="UI\Netel.ToolsMenu.pas">
+            <Form>NetelToolsMenu</Form>
+            <DesignClass>TFrame</DesignClass>
+        </DCCReference>
+        <DCCReference Include="UI\Netel.Desktop.AccessPage.pas">
+            <Form>NetelDesktopAccessPage</Form>
+            <DesignClass>TFrame</DesignClass>
+        </DCCReference>
+        <DCCReference Include="UI\Netel.GroupPeerDialog.pas">
+            <Form>NetelGroupPeerDialog</Form>
+        </DCCReference>
         <DCCReference Include="UI\Netel.MainForm.pas">
             <Form>P2PMainForm</Form>
             <FormType>dfm</FormType>
         </DCCReference>
+        <DCCReference Include="Netel.OwnerServices.pas"/>
+        <DCCReference Include="UI\Netel.Desktop.Viewer.pas">
+            <Form>NetelDesktopViewer</Form>
+        </DCCReference>
+        <DCCReference Include="UI\Netel.Desktop.DisplayDialog.pas">
+            <Form>NetelDesktopDisplayDialog</Form>
+        </DCCReference>
+        <DCCReference Include="RemoteDesktop\Netel.Desktop.Service.pas"/>
+        <DCCReference Include="RemoteDesktop\P2P.Desktop.Access.pas"/>
+        <DCCReference Include="RemoteDesktop\P2P.Desktop.Grants.pas"/>
+        <DCCReference Include="RemoteDesktop\P2P.Desktop.Wire.pas"/>
+        <DCCReference Include="RemoteDesktop\P2P.Desktop.Types.pas"/>
+        <DCCReference Include="RemoteDesktop\P2P.Desktop.Dxgi.pas"/>
+        <DCCReference Include="RemoteDesktop\P2P.Desktop.Canvas.pas"/>
+        <DCCReference Include="RemoteDesktop\P2P.Desktop.Codec.Intf.pas"/>
+        <DCCReference Include="RemoteDesktop\P2P.Desktop.Codec.pas"/>
+        <DCCReference Include="RemoteDesktop\P2P.Desktop.Jpeg.pas"/>
+        <DCCReference Include="RemoteDesktop\P2P.Desktop.Jpeg.Decoder.pas"/>
+        <DCCReference Include="RemoteDesktop\P2P.Desktop.H264.pas"/>
+        <DCCReference Include="RemoteDesktop\P2P.Desktop.H264.Encoder.pas"/>
+        <DCCReference Include="RemoteDesktop\P2P.Desktop.H264.Decoder.pas"/>
+        <DCCReference Include="RemoteDesktop\P2P.Desktop.MediaFoundation.pas"/>
+        <DCCReference Include="RemoteDesktop\P2P.Desktop.Stream.pas"/>
+        <DCCReference Include="RemoteDesktop\P2P.Desktop.Stream.Intf.pas"/>
+        <DCCReference Include="RemoteDesktop\P2P.Desktop.MediaWorker.pas"/>
+        <DCCReference Include="RemoteDesktop\P2P.Desktop.Input.pas"/>
+        <DCCReference Include="UI\Netel.Desktop.MouseFilter.pas"/>
+        <DCCReference Include="RemoteDesktop\P2P.Desktop.Displays.pas"/>
+        <DCCReference Include="RemoteDesktop\Netel.Rdp.Service.pas"/>
+        <DCCReference Include="RemoteDesktop\P2P.Rdp.Wire.pas"/>
+        <DCCReference Include="RemoteDesktop\P2P.Rdp.Tcp.pas"/>
+        <DCCReference Include="Voice\Netel.Voice.Intf.pas"/>
+        <DCCReference Include="Voice\Netel.AudioProcessing.pas"/>
+        <DCCReference Include="Voice\Netel.Voice.Opus.pas"/>
+        <DCCReference Include="Voice\Netel.Voice.Windows.pas"/>
+        <DCCReference Include="Voice\Netel.Voice.Media.pas"/>
+        <DCCReference Include="Voice\Netel.Voice.Message.pas"/>
+        <DCCReference Include="Voice\Netel.Voice.Group.pas"/>
+        <DCCReference Include="Voice\Netel.Voice.Service.pas"/>
+        <DCCReference Include="UI\Netel.Voice.Dialog.pas">
+            <Form>NetelVoiceDialog</Form>
+        </DCCReference>
+        <DCCReference Include="UI\Netel.Vpn.AccessPage.pas">
+            <Form>NetelVpnAccessPage</Form>
+            <DesignClass>TFrame</DesignClass>
+        </DCCReference>
+        <DCCReference Include="UI\Netel.Vpn.Dialog.pas">
+            <Form>NetelVpnDialog</Form>
+        </DCCReference>
+        <DCCReference Include="Vpn\Netel.Vpn.Commands.pas"/>
+        <DCCReference Include="Vpn\Netel.Vpn.Bridge.pas"/>
+        <DCCReference Include="Vpn\Netel.Vpn.Client.pas"/>
+        <DCCReference Include="Vpn\NetelV.Protocol.pas"/>
+        <DCCReference Include="Vpn\NetelV.Settings.pas"/>
         <DCCReference Include="Common\P2P.Comm.Intf.pas"/>
         <DCCReference Include="Common\P2P.CommData.pas"/>
         <DCCReference Include="Common\P2P.CommDataPool.pas"/>
@@ -310,6 +415,14 @@
         <DCCReference Include="Common\P2P.GroupSecurity.pas"/>
         <DCCReference Include="Network\P2P.Udp.Intf.pas"/>
         <DCCReference Include="Network\P2P.UdpTransport.pas"/>
+        <DCCReference Include="Network\P2P.Relay.Protocol.pas"/>
+        <DCCReference Include="Network\P2P.HolePunch.Protocol.pas"/>
+        <DCCReference Include="Network\P2P.SuperNode.Protocol.pas"/>
+        <DCCReference Include="Network\P2P.SuperNode.Verification.pas"/>
+        <DCCReference Include="Rpc\P2P.SuperNode.Intf.pas"/>
+        <DCCReference Include="Network\P2P.HolePunch.pas"/>
+        <DCCReference Include="Network\P2P.Relay.Server.pas"/>
+        <DCCReference Include="Network\P2P.Relay.Client.pas"/>
         <DCCReference Include="Network\P2P.Peer.Intf.pas"/>
         <DCCReference Include="Network\P2P.Peer.pas"/>
         <DCCReference Include="Network\P2P.PeerList.pas"/>
@@ -339,43 +452,6 @@
         <DCCReference Include="Rpc\P2P.Rpc.Client.pas"/>
         <DCCReference Include="Rpc\P2P.Rpc.Server.pas"/>
         <DCCReference Include="Sessions\P2P.SessionManager.pas"/>
-        <DCCReference Include="UI\Netel.Desktop.Viewer.pas"><Form>NetelDesktopViewer</Form></DCCReference>
-        <DCCReference Include="Voice\Netel.Voice.Intf.pas"/>
-        <DCCReference Include="Voice\Netel.AudioProcessing.pas"/>
-        <DCCReference Include="Voice\Netel.Voice.Opus.pas"/>
-        <DCCReference Include="Voice\Netel.Voice.Windows.pas"/>
-        <DCCReference Include="Voice\Netel.Voice.Media.pas"/>
-        <DCCReference Include="Voice\Netel.Voice.Message.pas"/>
-        <DCCReference Include="Voice\Netel.Voice.Group.pas"/>
-        <DCCReference Include="Voice\Netel.Voice.Service.pas"/>
-        <DCCReference Include="UI\Netel.Voice.Dialog.pas"><Form>NetelVoiceDialog</Form></DCCReference>
-        <DCCReference Include="UI\Netel.Vpn.AccessPage.pas"><Form>NetelVpnAccessPage</Form><DesignClass>TFrame</DesignClass></DCCReference>
-        <DCCReference Include="UI\Netel.Vpn.Dialog.pas"><Form>NetelVpnDialog</Form></DCCReference>
-        <DCCReference Include="Vpn\Netel.Vpn.Commands.pas"/>
-        <DCCReference Include="UI\Netel.Desktop.DisplayDialog.pas"><Form>NetelDesktopDisplayDialog</Form></DCCReference>
-        <DCCReference Include="RemoteDesktop\Netel.Desktop.Service.pas"/>
-        <DCCReference Include="RemoteDesktop\P2P.Desktop.Access.pas"/>
-        <DCCReference Include="RemoteDesktop\P2P.Desktop.Grants.pas"/>
-        <DCCReference Include="RemoteDesktop\P2P.Desktop.Wire.pas"/>
-        <DCCReference Include="RemoteDesktop\P2P.Desktop.Types.pas"/>
-        <DCCReference Include="RemoteDesktop\P2P.Desktop.Dxgi.pas"/>
-        <DCCReference Include="RemoteDesktop\P2P.Desktop.Canvas.pas"/>
-        <DCCReference Include="RemoteDesktop\P2P.Desktop.Codec.Intf.pas"/>
-        <DCCReference Include="RemoteDesktop\P2P.Desktop.Codec.pas"/>
-        <DCCReference Include="RemoteDesktop\P2P.Desktop.Jpeg.pas"/>
-        <DCCReference Include="RemoteDesktop\P2P.Desktop.Jpeg.Decoder.pas"/>
-        <DCCReference Include="RemoteDesktop\P2P.Desktop.H264.pas"/>
-        <DCCReference Include="RemoteDesktop\P2P.Desktop.H264.Encoder.pas"/>
-        <DCCReference Include="RemoteDesktop\P2P.Desktop.H264.Decoder.pas"/>
-        <DCCReference Include="RemoteDesktop\P2P.Desktop.MediaFoundation.pas"/>
-        <DCCReference Include="RemoteDesktop\P2P.Desktop.Stream.pas"/>
-        <DCCReference Include="RemoteDesktop\P2P.Desktop.Stream.Intf.pas"/>
-        <DCCReference Include="RemoteDesktop\P2P.Desktop.MediaWorker.pas"/>
-        <DCCReference Include="RemoteDesktop\Netel.Rdp.Service.pas"/>
-        <DCCReference Include="RemoteDesktop\P2P.Rdp.Wire.pas"/>
-        <DCCReference Include="RemoteDesktop\P2P.Rdp.Tcp.pas"/>
-        <DCCReference Include="RemoteDesktop\P2P.Desktop.Input.pas"/>
-        <DCCReference Include="RemoteDesktop\P2P.Desktop.Displays.pas"/>
         <DCCReference Include="Storage\P2P.Storage.Intf.pas"/>
         <DCCReference Include="Storage\P2P.FirebirdStore.pas"/>
         <DCCReference Include="Chat\P2P.Chat.Intf.pas"/>
@@ -406,6 +482,7 @@
         <DCCReference Include="FileTransfer\P2P.FileTransfers.pas"/>
         <DCCReference Include="P2P.CommWorker.pas"/>
         <DCCReference Include="P2P.Stack.pas"/>
+        <DCCReference Include="P2P.Discovery.pas"/>
         <DCCReference Include="P2P.Application.pas"/>
         <DCCReference Include="Stable\P2P.ConnectionReliable.Intf.pas"/>
         <BuildConfiguration Include="Base">

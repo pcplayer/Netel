@@ -14,7 +14,7 @@ const
 {$IFDEF NETEL_RELEASE_KEY}
 {$I NetelReleaseKey.inc}
 {$ELSE}
-  PublisherKey = 'AhQTeOHR9qw905efUQjnsxl8690CAzpKmSTtFYdRkqeZ';
+  PublisherKey = 'AhQTeOHR9qw905efUQjnsxl8690CAzpKmSTtFYdRkqeZ';    //如果你是开发者，你想用户通过你自己的 Netel 作为升级新程序的发布节点，你可以把这个 key 替换为你自己的 Netel 创建的公钥。
 {$ENDIF}
   UpdateFile = 'Netel.zip';
 
