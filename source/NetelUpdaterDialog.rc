@@ -1,0 +1,9 @@
+101 DIALOG 0, 0, 228, 65
+STYLE 0x80C008C0
+CAPTION "Netel"
+FONT 10, "Microsoft YaHei UI"
+BEGIN
+    ICON "MAINICON", 100, 13, 16, 24, 24
+    LTEXT "", 102, 47, 14, 175, 15
+    CONTROL "", 103, "msctls_progress32", 0x50000008, 47, 34, 165, 7
+END
