@@ -351,6 +351,16 @@
             <FormType>dfm</FormType>
         </DCCReference>
         <DCCReference Include="Netel.OwnerServices.pas"/>
+        <DCCReference Include="Netel.Accounts.pas"/>
+        <DCCReference Include="Netel.AccountProof.pas"/>
+        <None Include="Netel.AccountChat.inc"/>
+        <None Include="Netel.AccountInvite.inc"/>
+        <None Include="Netel.AccountRecovery.inc"/>
+        <None Include="Netel.AccountGroup.inc"/>
+        <DCCReference Include="UI\Netel.AccountFrame.pas">
+            <Form>NetelAccountFrame</Form>
+            <DesignClass>TFrame</DesignClass>
+        </DCCReference>
         <DCCReference Include="UI\Netel.Desktop.Viewer.pas">
             <Form>NetelDesktopViewer</Form>
         </DCCReference>

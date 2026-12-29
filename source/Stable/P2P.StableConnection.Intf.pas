@@ -25,10 +25,12 @@ type
   IStableConnection = interface(ICommReceiver)
     ['{9E083E86-6E93-44AF-98ED-5D696A0C620F}']
     procedure Initialize(const AEndpoint: TPeerEndpoint;
-      const ADeliveredChannelsPool: IDeliveredChannelsPool = nil);
+      const ADeliveredChannelsPool: IDeliveredChannelsPool = nil;
+      ALocalSocketId: Cardinal = PRIMARY_SOCKET_ID);
     procedure Configure(const ALocalId, AName, ABootId: string;
       const APool: ICommDataPool; const AOutput: ICommSender; const ALocalPeer: IPeer = nil);
     function GetEndpoint: TPeerEndpoint;
+    function GetLocalSocketId: Cardinal;
     function UseVerifiedSource(AGeneration: UInt64; const ASource: TPeerEndpoint): Boolean;
     function IsVerifiedSource(const ASource: TPeerEndpoint): Boolean;
     function GetState: TStableConnectionState;
@@ -68,6 +70,7 @@ type
     procedure FlushReliableOutput;
     function PendingSessionBusinessCount(ASessionId: UInt64): Integer;
     property Endpoint: TPeerEndpoint read GetEndpoint;
+    property LocalSocketId: Cardinal read GetLocalSocketId;
     property State: TStableConnectionState read GetState;
     property InboundId: UInt64 read GetInboundId;
     property OutboundId: UInt64 read GetOutboundId;

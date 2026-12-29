@@ -16,6 +16,7 @@ type
     function KeyText: string;
     function Fingerprint: string;
     function Encode: string;
+    function SaveVerified(const AFileName: string): TDateTime;
     class function Decode(const AText: string): TPeerPublicIdentity; static;
   end;
 
@@ -28,6 +29,8 @@ type
     procedure Generate;
     procedure Restore(const AProtected: TBytes; const AId: TGUID);
     function Protect(const AId: TGUID): TBytes;
+    function SealTransfer(ADevice: TPeerIdentity; const ADocument, APassword: string): string;
+    function OpenTransfer(ADevice: TPeerIdentity; const APackage, APassword: string): string;
     function Sign(const AData: TBytes): TEccSignature;
     property PublicKey: TEccPublicKey read FPublicKey;
   end;
@@ -38,7 +41,7 @@ function DecodePeerPublicKey(const AText: string): TEccPublicKey;
 implementation
 
 uses
-  System.Classes, System.JSON, System.NetEncoding, Winapi.Windows,
+  System.Classes, System.JSON, System.NetEncoding, System.IOUtils, Winapi.Windows,
   mormot.core.base, mormot.crypt.core;
 
 const
@@ -47,6 +50,10 @@ const
   PEER_KEY_FIELD_COUNT = 5;
   PEER_NAME_MAX_LENGTH = 120;
   CRYPTPROTECT_UI_FORBIDDEN = 1;
+  TRANSFER_PREFIX = 'NetelRecovery1.';
+  TRANSFER_SALT_SIZE = 16;
+  TRANSFER_ROUNDS = 600000;
+  TRANSFER_MAX_BYTES = 131072;
 
 type
   TIdentityBlob = record
@@ -170,6 +177,54 @@ begin
   end;
 end;
 
+{作用：保存并核对公开身份。使用位置：本机公钥导出。
+ 实现方法：同目录暂存后替换，回读最终文件并返回实际修改时间。写入时间：2026-12-28 01:55。}
+function TPeerPublicIdentity.SaveVerified(const AFileName: string): TDateTime;
+var
+  ATemporary: string;
+  ABytes: TBytes;
+  AExpected: TPeerPublicIdentity;
+
+  {作用：核对已写入的文件。使用位置：替换前后。
+   实现方法：限制读取长度并复用原公钥解码器。写入时间：2026-12-28 01:55。}
+  procedure CheckFile(const APath: string);
+  var
+    AStream: TFileStream;
+    ARead: TBytes;
+    AActual: TPeerPublicIdentity;
+  begin
+    AStream := TFileStream.Create(APath, fmOpenRead or fmShareDenyWrite);
+    try
+      if AStream.Size <> Length(ABytes) then
+        raise EInOutError.Create('公钥文件回读长度不符');
+      SetLength(ARead, Length(ABytes));
+      AStream.ReadBuffer(ARead[0], Length(ARead));
+      AActual := TPeerPublicIdentity.Decode(TEncoding.UTF8.GetString(ARead));
+      if not IsEqualGUID(AActual.Id, AExpected.Id) or (AActual.Name <> AExpected.Name) or
+        (AActual.KeyText <> AExpected.KeyText) then
+        raise EInOutError.Create('公钥文件与本机设备身份不符');
+    finally
+      AStream.Free;
+    end;
+  end;
+
+begin
+  AExpected := Self;
+  ABytes := TEncoding.UTF8.GetBytes(Encode);
+  ATemporary := TPath.Combine(ExtractFilePath(AFileName), TPath.GetRandomFileName);
+  try
+    TFile.WriteAllBytes(ATemporary, ABytes);
+    CheckFile(ATemporary);
+    if not MoveFileEx(PChar(ATemporary), PChar(AFileName), MOVEFILE_REPLACE_EXISTING or MOVEFILE_WRITE_THROUGH) then
+      RaiseLastOSError;
+  finally
+    if TFile.Exists(ATemporary) then
+      TFile.Delete(ATemporary);
+  end;
+  CheckFile(AFileName);
+  Result := TFile.GetLastWriteTime(AFileName);
+end;
+
 {作用：清除私钥。使用位置：身份服务释放或换钥时。
  实现方法：销毁对象前清零私钥缓冲区。
  写入时间：2026-12-02 00:53。}
@@ -247,6 +302,94 @@ begin
   AHash := Sha256Digest(Pointer(AData), Length(AData));
   if not Ecc256r1Sign(FPrivateKey, AHash, Result) then
     raise EInvalidOpException.Create('无法签署握手数据');
+end;
+
+{作用：封装可携带的账号和主控密钥。使用位置：账号换机导出。
+ 实现方法：用 mORMot 的随机盐、PBKDF2 和 AES-GCM 认证加密。写入时间：2026-12-27 01:43。}
+function TPeerIdentity.SealTransfer(ADevice: TPeerIdentity; const ADocument, APassword: string): string;
+var
+  ASalt, APasswordBytes, ADoc, APlain, ACipher: RawByteString;
+  ABytes: TBytes;
+  AKey: TSha256Digest;
+  AAes: TAesGcm;
+  AKeysSize: Integer;
+begin
+  if Length(APassword) < 12 then
+    raise EArgumentException.Create('恢复包口令至少需要 12 个字符');
+  ADoc := UTF8String(ADocument);
+  if (ADoc = '') or (Length(ADoc) > TRANSFER_MAX_BYTES div 2) then
+    raise EArgumentException.Create('账号恢复资料大小无效');
+  ASalt := TAesPrng.Main.FillRandom(TRANSFER_SALT_SIZE);
+  APasswordBytes := UTF8String(APassword);
+  AKeysSize := SizeOf(FPrivateKey) + SizeOf(ADevice.FPrivateKey);
+  SetLength(APlain, AKeysSize + Length(ADoc));
+  Move(FPrivateKey, APlain[1], SizeOf(FPrivateKey));
+  Move(ADevice.FPrivateKey, APlain[SizeOf(FPrivateKey) + 1], SizeOf(ADevice.FPrivateKey));
+  Move(ADoc[1], APlain[AKeysSize + 1], Length(ADoc));
+  AAes := nil;
+  try
+    Pbkdf2HmacSha256(APasswordBytes, ASalt, TRANSFER_ROUNDS, AKey);
+    AAes := TAesGcm.Create(AKey, 256);
+    ACipher := AAes.MacAndCrypt(APlain, True, True, TRANSFER_PREFIX);
+    if ACipher = '' then
+      raise EInvalidOpException.Create('无法加密账号恢复包');
+    ACipher := ASalt + ACipher;
+    SetLength(ABytes, Length(ACipher));
+    Move(ACipher[1], ABytes[0], Length(ACipher));
+    Result := TRANSFER_PREFIX + TNetEncoding.Base64.EncodeBytesToString(ABytes);
+  finally
+    AAes.Free;
+    FillZero(AKey, SizeOf(AKey));
+    if APasswordBytes <> '' then
+      FillZero(APasswordBytes[1], Length(APasswordBytes));
+    FillZero(APlain[1], Length(APlain));
+  end;
+end;
+
+{作用：解开账号和主控密钥。使用位置：账号换机导入。
+ 实现方法：先核对认证标签，再加载私钥并推导对应公钥。写入时间：2026-12-27 01:43。}
+function TPeerIdentity.OpenTransfer(ADevice: TPeerIdentity; const APackage, APassword: string): string;
+var
+  ABytes: TBytes;
+  ASalt, APasswordBytes, ACipher, APlain: RawByteString;
+  ADoc: UTF8String;
+  AKey: TSha256Digest;
+  AAes: TAesGcm;
+  AKeysSize: Integer;
+begin
+  if (Length(APackage) > TRANSFER_MAX_BYTES) or not APackage.StartsWith(TRANSFER_PREFIX) or
+    (APassword = '') then
+    raise EConvertError.Create('账号恢复包格式无效');
+  ABytes := TNetEncoding.Base64.DecodeStringToBytes(Copy(APackage, Length(TRANSFER_PREFIX) + 1, MaxInt));
+  if Length(ABytes) <= TRANSFER_SALT_SIZE + 48 then
+    raise EConvertError.Create('账号恢复包不完整');
+  SetString(ASalt, PAnsiChar(@ABytes[0]), TRANSFER_SALT_SIZE);
+  SetString(ACipher, PAnsiChar(@ABytes[TRANSFER_SALT_SIZE]), Length(ABytes) - TRANSFER_SALT_SIZE);
+  APasswordBytes := UTF8String(APassword);
+  AKeysSize := SizeOf(FPrivateKey) + SizeOf(ADevice.FPrivateKey);
+  AAes := nil;
+  try
+    Pbkdf2HmacSha256(APasswordBytes, ASalt, TRANSFER_ROUNDS, AKey);
+    AAes := TAesGcm.Create(AKey, 256);
+    APlain := AAes.MacAndCrypt(ACipher, False, True, TRANSFER_PREFIX);
+    if Length(APlain) <= AKeysSize then
+      raise EConvertError.Create('恢复包口令不正确或文件已损坏');
+    Move(APlain[1], FPrivateKey, SizeOf(FPrivateKey));
+    Move(APlain[SizeOf(FPrivateKey) + 1], ADevice.FPrivateKey, SizeOf(ADevice.FPrivateKey));
+    Ecc256r1PublicFromPrivate(FPrivateKey, FPublicKey);
+    Ecc256r1PublicFromPrivate(ADevice.FPrivateKey, ADevice.FPublicKey);
+    if not ValidPeerPublicKey(FPublicKey) or not ValidPeerPublicKey(ADevice.FPublicKey) then
+      raise EConvertError.Create('恢复包密钥无效');
+    SetString(ADoc, PAnsiChar(@APlain[AKeysSize + 1]), Length(APlain) - AKeysSize);
+    Result := string(ADoc);
+  finally
+    AAes.Free;
+    FillZero(AKey, SizeOf(AKey));
+    if APasswordBytes <> '' then
+      FillZero(APasswordBytes[1], Length(APasswordBytes));
+    if APlain <> '' then
+      FillZero(APlain[1], Length(APlain));
+  end;
 end;
 
 end.

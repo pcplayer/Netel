@@ -16,6 +16,7 @@ type
     StoredAt: TDateTime;
     Id: string;
     Sender: string;
+    SenderName: string;
     Body: string;
     Kind: TChatMessageKind;
     ImageData, VoiceData: TBytes;

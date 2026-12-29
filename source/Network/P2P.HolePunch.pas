@@ -11,7 +11,8 @@ type
   THolePunchActivity = (hpaNone, hpaInitiating, hpaInvited);
   TConnectionLogEvent = procedure(const ALine: string) of object;
   THolePunchSend = procedure(const ABytes: TBytes; const AEndpoint,
-    ARelaySource, ARelayServer: TPeerEndpoint) of object;
+    ARelaySource, ARelayServer: TPeerEndpoint; ALocalSocketId: Cardinal) of object;
+  THolePunchSocket = function(const AServer, APeer: TPeerEndpoint): Cardinal of object;
   THolePunchRelayOffer = procedure(const ATransactionId, APeerId: TGUID;
     const ARelay, AOffered: TPeerEndpoint) of object;
   THolePunchCompleted = procedure(const APeerId: TGUID; const AServer, ASource, ACandidate,
@@ -26,6 +27,7 @@ type
     private
       FPeerId, FChallenge: TGUID;
       FDeadline: UInt64;
+      FLocalSocketId: Cardinal;
       FVersion: Byte;
       FProbeIssued, FStarted, FVerified: Boolean;
       FInvited: Boolean;
@@ -40,6 +42,7 @@ type
     FLocalId: TGUID;
     FLocalPeer: IPeer;
     FOnSend: THolePunchSend;
+    FOnSocket: THolePunchSocket;
     FOnTrace: TConnectionLogEvent;
     FOnCompleted: THolePunchCompleted;
     FOnRelayOffer: THolePunchRelayOffer;
@@ -70,6 +73,8 @@ type
     procedure Pump(ANow: UInt64);
     function PeerActivity(const APeerId: TGUID; ANow: UInt64): THolePunchActivity;
     procedure Reset;
+    function UsesSocket(AId: Cardinal): Boolean;
+    property OnSocket: THolePunchSocket write FOnSocket;
     property OnSend: THolePunchSend write FOnSend;
     property OnTrace: TConnectionLogEvent write FOnTrace;
     property OnCompleted: THolePunchCompleted write FOnCompleted;
@@ -268,6 +273,8 @@ begin
     Exit;
   ATransaction := FTransactions[AId];
   ATransaction.FStarted := True;
+  if Assigned(FOnSocket) then
+    ATransaction.FLocalSocketId := FOnSocket(AServer, ACandidate);
   ATransaction.FVersion := HOLE_PUNCH_IN_PLACE_VERSION;
   ATransaction.FServer := AServer;
   ATransaction.FDirectInvite := ADirectInvite;
@@ -310,6 +317,10 @@ begin
   if not DecodeHolePunch(ABytes, AFrame) then
     Exit;
   ANow := GetTickCount64;
+  ATransaction := ActiveTransaction(AFrame.TransactionId, ANow);
+  if Assigned(ATransaction) and (ATransaction.FLocalSocketId <> 0) and
+    (ATransaction.FLocalSocketId <> AData.LocalSocketId) then
+    Exit;
   if AFrame.Kind = hpReady then
   begin
     ATransaction := ActiveTransaction(AFrame.TransactionId, ANow);
@@ -344,6 +355,7 @@ begin
     begin
       ATransaction := FTransactions[AFrame.TransactionId];
       ATransaction.FInvited := True;
+      ATransaction.FLocalSocketId := AData.LocalSocketId;
       ATransaction.FVersion := AFrame.Version;
       ATransaction.FServer := AServer;
       ATransaction.FSource := ASource;
@@ -368,7 +380,7 @@ begin
         if ATransaction.FProbesSent = 0 then
           Trace('punch.ready_sent', AFrame.TransactionId, ATransaction, ACandidate);
         FOnSend(MakeFrame(AFrame.TransactionId, AFrame.Challenge, hpReady, AFrame.Version),
-          ACandidate, ASource, AServer);
+          ACandidate, ASource, AServer, ATransaction.FLocalSocketId);
       end;
     end;
     Exit;
@@ -387,7 +399,8 @@ begin
           (ATransaction.FProbeTarget.Port <> AEndpoint.Port) then
           Trace('punch.probe_received', AFrame.TransactionId, ATransaction, AEndpoint);
         ATransaction.FProbeTarget := AEndpoint;
-        FOnSend(AReply, AEndpoint, Default(TPeerEndpoint), Default(TPeerEndpoint));
+        FOnSend(AReply, AEndpoint, Default(TPeerEndpoint), Default(TPeerEndpoint),
+          ATransaction.FLocalSocketId);
       end;
     hpEndpointVerified:
       if not ATransaction.FVerified then
@@ -437,9 +450,11 @@ begin
       begin
         AOffer := MakeFrame(AId, ATransaction.FChallenge, hpOffer, ATransaction.FVersion);
         if ATransaction.FDirectInvite.Port <> 0 then
-          FOnSend(AOffer, ATransaction.FDirectInvite, Default(TPeerEndpoint), Default(TPeerEndpoint))
+          FOnSend(AOffer, ATransaction.FDirectInvite, Default(TPeerEndpoint), Default(TPeerEndpoint),
+            ATransaction.FLocalSocketId)
         else
-          FOnSend(AOffer, ATransaction.FCandidate, ATransaction.FSource, ATransaction.FServer);
+          FOnSend(AOffer, ATransaction.FCandidate, ATransaction.FSource, ATransaction.FServer,
+            ATransaction.FLocalSocketId);
       end;
       if ATransaction.FReadyUntil > ANow then
         Continue;
@@ -452,14 +467,28 @@ begin
         Trace('punch.probe_sent', AId, ATransaction, ATransaction.FProbeTarget);
       Inc(ATransaction.FProbesSent);
       AProbe := MakeProbe(AId, ANow);
-      FOnSend(AProbe, ATransaction.FProbeTarget, Default(TPeerEndpoint), Default(TPeerEndpoint));
+      FOnSend(AProbe, ATransaction.FProbeTarget, Default(TPeerEndpoint), Default(TPeerEndpoint),
+        ATransaction.FLocalSocketId);
       if ATransaction.FProbesReceived = 0 then
         for AAlternate in ATransaction.FAlternates do
-          FOnSend(AProbe, AAlternate, Default(TPeerEndpoint), Default(TPeerEndpoint));
+          FOnSend(AProbe, AAlternate, Default(TPeerEndpoint), Default(TPeerEndpoint),
+            ATransaction.FLocalSocketId);
     end;
   end;
 end;
 
+
+{作用：检查仍在使用的打洞路径。使用位置：通信线程回收端口前。
+  实现方法：检查当前事务的固定标识。写入时间：2026-12-29 11:31。}
+function THolePunch.UsesSocket(AId: Cardinal): Boolean;
+var
+  ATransaction: TTransaction;
+begin
+  for ATransaction in FTransactions.Values do
+    if ATransaction.FLocalSocketId = AId then
+      Exit(True);
+  Result := False;
+end;
 
 {作用：取消由旧中继建立的打洞事务。使用位置：通讯所有者切换转发端点。
  实现方法：直接清空事务，避免旧公网映射被回退路径复用。写入时间：2026-12-07 03:48。}

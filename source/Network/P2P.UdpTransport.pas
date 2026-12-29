@@ -13,7 +13,14 @@ type
 {$IFEND}
   TUdpTransport = class(TInterfacedObject, ICommSender, IUdpTransport)
   private type
+    TLocalServer = class(TIdUDPServer)
+    public
+      SocketId: Cardinal;
+      PendingSends: Integer;
+      ProbePin: ICommReceiver;
+    end;
     TUdpSendItem = record
+      Server: TLocalServer;
       Data: ICommData;
 {$IFDEF STABLE_UDP_SEND_PROFILE}
       QueuedAt, DequeuedAt: Int64;
@@ -21,7 +28,10 @@ type
 {$ENDIF}
     end;
   private
-    FServer: TIdUDPServer;
+    FServer: TLocalServer;
+    FExtra: array[0..1] of TLocalServer;
+    FSocketLock: TCriticalSection;
+    FLastSocketId: Cardinal;
     FLanPackets: TThreadedQueue<ICommData>;
     FBoundPort: Word;
     FHandshakeTrace: TUdpHandshakeTrace;
@@ -55,6 +65,8 @@ type
 {$IFDEF NETEL_RATE_TEST}
     FRateSentBytes, FRateReceivedBytes: Int64;
 {$ENDIF}
+    function AcquireServer(AId: Cardinal): TLocalServer;
+    procedure ReleaseServer(AServer: TLocalServer);
     function TakeOutbound(out AClosing: Boolean): Boolean;
     procedure SendBatch;
     procedure SendLoop;
@@ -65,7 +77,7 @@ type
     procedure SendToEndpoint(ABinding: TIdSocketHandle; const ATarget: TPeerEndpoint;
       const ABytes: TBytes; ACount: Integer);
     procedure TraceHandshake(const AEndpoint: TPeerEndpoint; const ABytes: TBytes;
-      ACount: Integer; const AStage: string; AError: Exception = nil);
+      ACount: Integer; const AStage: string; ALocalPort: Word; AError: Exception = nil);
 {$IFDEF STABLE_LOOPBACK_TRACE}
     procedure TraceStableFrame(const ABytes: TBytes; ACount: Integer; const AStage: string;
       AEntry, AAcquired, AFinished: Int64);
@@ -75,6 +87,7 @@ type
       AStarted, AFinished: Int64; const AItem: TUdpSendItem);
 {$ENDIF}
     procedure ConfigureReceiveBuffer(ABinding: TIdSocketHandle);
+    procedure ConfigureExtraBuffer(ABinding: TIdSocketHandle);
     function GetReceiveOutPin: ICommReceiver;
     procedure UdpRead(AThread: TIdUDPListenerThread; const AData: TIdBytes;
       ABinding: TIdSocketHandle);
@@ -90,6 +103,9 @@ type
       ATrace: TUdpHandshakeTrace);
     function TakeLanPacket(out AData: ICommData): Boolean;
     property BoundPort: Word read FBoundPort;
+    function OpenProbeSocket(const APin: ICommReceiver; out APort: Word): Cardinal;
+    function PromoteSocket(AId: Cardinal): Boolean;
+    function TryReleaseSocket(AId: Cardinal): Boolean;
     function GetSendInPin: ICommSender;
     procedure SetReceiveOutPin(const APin: ICommReceiver);
     procedure Send(const AData: ICommData);
@@ -195,7 +211,10 @@ begin
   FSendBatch := TList<TUdpSendItem>.Create;
   FSendBatch.Capacity := UDP_SEND_BATCH_SIZE;
   FSendWake := TEvent.Create(nil, False, False, '');
-  FServer := TIdUDPServer.Create(nil);
+  FSocketLock := TCriticalSection.Create;
+  FLastSocketId := PRIMARY_SOCKET_ID;
+  FServer := TLocalServer.Create(nil);
+  FServer.SocketId := PRIMARY_SOCKET_ID;
   FServer.ThreadedEvent := True;
   FServer.BufferSize := MaxIPv4UdpPayload;
   FServer.OnUDPRead := UdpRead;
@@ -264,11 +283,16 @@ end;
  实现方法：先等待 UDP 发送线程排空退出，再释放监听绑定和队列。
  写入时间：2026-11-18 22:30（补注）。}
 destructor TUdpTransport.Destroy;
+var
+  AServer: TLocalServer;
 begin
   try
     StopSending;
     // Indy 停用时等待监听线程退出，随后可安全释放回调使用的资源。
+    for AServer in FExtra do
+      AServer.Free;
     FServer.Free;
+    FSocketLock.Free;
   finally
     FOutboundAddresses.Free;
     FSendWake.Free;
@@ -278,6 +302,145 @@ begin
     FInbound.Free;
     inherited Destroy;
   end;
+end;
+
+{作用：申请附加 IPv4 监听。使用位置：通信线程发起端口探测。
+  实现方法：先接入独立探测 PIN，系统分配端口，激活后发布编号。写入时间：2026-12-29 11:08。}
+function TUdpTransport.OpenProbeSocket(const APin: ICommReceiver; out APort: Word): Cardinal;
+var
+  AServer: TLocalServer;
+  ABinding: TIdSocketHandle;
+  I: Integer;
+begin
+  Result := 0;
+  APort := 0;
+  if not Assigned(APin) or (FLastSocketId = High(Cardinal)) then
+    Exit;
+  // 仅通信线程增删槽位，发送线程在锁内取得在途引用。
+  for I := Low(FExtra) to High(FExtra) do
+    if not Assigned(FExtra[I]) then
+    begin
+      Inc(FLastSocketId);
+      AServer := TLocalServer.Create(nil);
+      try
+        AServer.SocketId := FLastSocketId;
+        AServer.ProbePin := APin;
+        AServer.ThreadedEvent := True;
+        AServer.BufferSize := MaxIPv4UdpPayload;
+        AServer.OnUDPRead := UdpRead;
+        AServer.OnBeforeBind := ConfigureExtraBuffer;
+        ABinding := AServer.Bindings.Add;
+        ABinding.IPVersion := Id_IPv4;
+        ABinding.IP := UDP_IPV4_WILDCARD;
+        ABinding.Port := 0;
+        AServer.Active := True;
+        APort := ABinding.Port;
+        if APort = 0 then
+          Exit;
+        Result := AServer.SocketId;
+        FSocketLock.Enter;
+        try
+          FExtra[I] := AServer;
+          AServer := nil;
+        finally
+          FSocketLock.Leave;
+        end;
+      finally
+        AServer.Free;
+      end;
+      Exit;
+    end;
+end;
+
+{作用：将探测端口交给共用接收链。使用位置：通信线程验证直接 PONG 后。
+  实现方法：移除临时 PIN，不重新绑定端口。写入时间：2026-12-29 11:08。}
+function TUdpTransport.PromoteSocket(AId: Cardinal): Boolean;
+var
+  AServer: TLocalServer;
+  APrevious: ICommReceiver;
+begin
+  Result := False;
+  FSocketLock.Enter;
+  try
+    for AServer in FExtra do
+      if Assigned(AServer) and (AServer.SocketId = AId) then
+      begin
+        APrevious := AServer.ProbePin;
+        AServer.ProbePin := nil;
+        Result := Assigned(APrevious);
+        Break;
+      end;
+  finally
+    FSocketLock.Leave;
+  end;
+  APrevious := nil;
+end;
+
+{作用：回收空闲附加端口。使用位置：通信线程确认没有路径引用后。
+  实现方法：先排除在途发送并摘除，再在锁外等待 Indy 回调退出。写入时间：2026-12-29 11:08。}
+function TUdpTransport.TryReleaseSocket(AId: Cardinal): Boolean;
+var
+  I: Integer;
+  AServer: TLocalServer;
+begin
+  AServer := nil;
+  FSocketLock.Enter;
+  try
+    for I := Low(FExtra) to High(FExtra) do
+      if Assigned(FExtra[I]) and (FExtra[I].SocketId = AId) then
+      begin
+        if TInterlocked.CompareExchange(FExtra[I].PendingSends, 0, 0) <> 0 then
+          Exit(False);
+        AServer := FExtra[I];
+        FExtra[I] := nil;
+        Break;
+      end;
+  finally
+    FSocketLock.Leave;
+  end;
+  AServer.Free;
+  Result := True;
+end;
+
+{作用：固定报文出口。使用位置：普通入队与实时直发。
+  实现方法：固定监听由传输器持有，附加监听在锁内计入在途数。写入时间：2026-12-29 11:08。}
+function TUdpTransport.AcquireServer(AId: Cardinal): TLocalServer;
+var
+  AServer: TLocalServer;
+begin
+  if AId <= PRIMARY_SOCKET_ID then
+    Exit(FServer);
+  Result := nil;
+  FSocketLock.Enter;
+  try
+    for AServer in FExtra do
+      if Assigned(AServer) and (AServer.SocketId = AId) then
+      begin
+        TInterlocked.Increment(AServer.PendingSends);
+        Exit(AServer);
+      end;
+  finally
+    FSocketLock.Leave;
+  end;
+end;
+
+{作用：解除发送占用。使用位置：发送完成或入队失败。
+  实现方法：仅递减附加监听的计数，回收统一在通信线程进行。写入时间：2026-12-29 11:08。}
+procedure TUdpTransport.ReleaseServer(AServer: TLocalServer);
+begin
+  if Assigned(AServer) and (AServer <> FServer) then
+    TInterlocked.Decrement(AServer.PendingSends);
+end;
+
+{作用：设置附加监听接收队列。使用位置：Indy 绑定备用端口前。
+  实现方法：与主监听使用相同容量，保留主监听的诊断值。写入时间：2026-12-29 11:31。}
+procedure TUdpTransport.ConfigureExtraBuffer(ABinding: TIdSocketHandle);
+var
+  ACurrent: Integer;
+begin
+  ABinding.GetSockOpt(Id_SOL_SOCKET, Id_SO_RCVBUF, ACurrent);
+  if ACurrent < UDP_RECEIVE_BUFFER_TARGET_BYTES then
+    ABinding.SetSockOpt(Id_SOL_SOCKET, Id_SO_RCVBUF, UDP_RECEIVE_BUFFER_TARGET_BYTES);
 end;
 
 {作用：为接收突发保留足够的 Windows 套接字队列空间。
@@ -376,7 +539,7 @@ end;
  实现方法：区分直收与中继封装，记录可关联的握手头和套接字结果。
  写入时间：2026-12-12 11:14。}
 procedure TUdpTransport.TraceHandshake(const AEndpoint: TPeerEndpoint;
-  const ABytes: TBytes; ACount: Integer; const AStage: string; AError: Exception);
+  const ABytes: TBytes; ACount: Integer; const AStage: string; ALocalPort: Word; AError: Exception);
 var
   AHeader: TConnectionHeader;
   AHandshake: THandshakeHeader;
@@ -402,6 +565,16 @@ begin
   if ABytes[AOffset] <> ProtocolVersion then
     Exit;
   Move(ABytes[AOffset], AHeader, SizeOf(AHeader));
+  if AHeader.Kind = ProbePacket then
+  begin
+    // 探测包不含握手头。这里只记录公共头，命令解析和应答匹配归 Stable。
+    ALine := Format('probe.udp_%s endpoint=%s:%d path=%s local_port=%d target_id=%s',
+      [AStage, AEndpoint.IP, AEndpoint.Port, APath, ALocalPort, UIntToStr(AHeader.Target)]);
+    if Assigned(AError) then
+      ALine := ALine + ' error=' + AError.ClassName + ': ' + AError.Message;
+    FHandshakeTrace(ALine);
+    Exit;
+  end;
   case AHeader.Kind of
     HelloPacket: AKind := 'hello';
     HelloAckPacket: AKind := 'hello_ack';
@@ -418,7 +591,7 @@ begin
   Move(ABytes[AOffset + SizeOf(AHeader)], AHandshake, SizeOf(AHandshake));
   ALine := Format('%s.udp_%s endpoint=%s:%d kind=%s path=%s local_port=%d tick_ms=%s ' +
     'version=%d sender=%s boot_id=%s inbound_id=%s target_id=%s',
-    [APrefix, AStage, AEndpoint.IP, AEndpoint.Port, AKind, APath, FBoundPort, UIntToStr(ATick),
+    [APrefix, AStage, AEndpoint.IP, AEndpoint.Port, AKind, APath, ALocalPort, UIntToStr(ATick),
      AHeader.Version, GUIDToString(AHandshake.PeerId), GUIDToString(AHandshake.BootId),
      UIntToStr(AHandshake.InboundId), UIntToStr(AHeader.Target)]);
   if AOffset <> 0 then
@@ -444,6 +617,7 @@ procedure TUdpTransport.UdpRead(AThread: TIdUDPListenerThread;
   const AData: TIdBytes; ABinding: TIdSocketHandle);
 var
   BData: ICommData;
+  AServer: TLocalServer;
   AReceiver: ICommReceiver;
   ASource: TPeerEndpoint;
   ADepth: Integer;
@@ -496,7 +670,8 @@ begin
 
   ASource.IP := ABinding.PeerIP;
   ASource.Port := ABinding.PeerPort;
-  TraceHandshake(ASource, TBytes(AData), Length(AData), 'received');
+  AServer := TLocalServer(AThread.Server);
+  TraceHandshake(ASource, TBytes(AData), Length(AData), 'received', ABinding.Port);
 {$IFDEF STABLE_LOOPBACK_TRACE}
   ASourceDone := TStopwatch.GetTimeStamp;
 {$ENDIF}
@@ -505,7 +680,25 @@ begin
   APoolDone := TStopwatch.GetTimeStamp;
 {$ENDIF}
   BData.Endpoint := ASource;
+  BData.LocalSocketId := AServer.SocketId;
   BData.SetPayload(TBytes(AData));
+  if AServer <> FServer then
+  begin
+    FSocketLock.Enter;
+    try
+      AReceiver := AServer.ProbePin;
+    finally
+      FSocketLock.Leave;
+    end;
+    if Assigned(AReceiver) then
+    begin
+      AReceiver.Receive(BData);
+      Exit;
+    end;
+    // LAN 广播与应答始终只使用固定监听。
+    if (Length(AData) >= SizeOf(TConnectionHeader)) and (AData[1] in [7, 8]) then
+      Exit;
+  end;
 {$IFDEF STABLE_LOOPBACK_TRACE}
   ACopyDone := TStopwatch.GetTimeStamp;
 {$ENDIF}
@@ -727,6 +920,7 @@ end;
  写入时间：2026-12-11 17:55。}
 procedure TUdpTransport.SendRealtime(const AData: ICommData);
 var
+  AServer: TLocalServer;
   AAddress: Winapi.WinSock.TSockAddrIn;
   ATarget: TPeerEndpoint;
   ABytes: TBytes;
@@ -745,9 +939,16 @@ begin
   AData.BorrowDatagram(ABytes, ACount);
   if (ACount <= 0) or (ACount > MaxIPv4UdpPayload) then
     Exit;
-  RecordOutboundAddress(ATarget.IP);
-  AData.DeliveryAccepted := IdWinsock2.sendto(FServer.Bindings[0].Handle, ABytes[0], ACount, 0,
-    IdWinsock2.PSockAddr(@AAddress), SizeOf(AAddress)) = ACount;
+  AServer := AcquireServer(AData.LocalSocketId);
+  if not Assigned(AServer) then
+    Exit;
+  try
+    RecordOutboundAddress(ATarget.IP);
+    AData.DeliveryAccepted := IdWinsock2.sendto(AServer.Bindings[0].Handle, ABytes[0], ACount, 0,
+      IdWinsock2.PSockAddr(@AAddress), SizeOf(AAddress)) = ACount;
+  finally
+    ReleaseServer(AServer);
+  end;
 {$IFDEF NETEL_RATE_TEST}
   if AData.DeliveryAccepted then
     TInterlocked.Add(FRateSentBytes, LinkRateBytes(ACount));
@@ -778,17 +979,28 @@ begin
   AItem.QueueDepth := 0;
 {$ENDIF}
   AWake := False;
-  AItems := FOutbound.LockList;
+  AItem.Server := AcquireServer(AData.LocalSocketId);
+  if not Assigned(AItem.Server) then
+  begin
+    AData.DeliveryAccepted := False;
+    Exit;
+  end;
   try
-    AClosing := FSendClosing <> 0;
-    if not AClosing then
-    begin
-      AItems.Add(AItem);
-      AWake := FSendWaiting;
-      FSendWaiting := False;
+    AItems := FOutbound.LockList;
+    try
+      AClosing := FSendClosing <> 0;
+      if not AClosing then
+      begin
+        AItems.Add(AItem);
+        AItem.Server := nil;
+        AWake := FSendWaiting;
+        FSendWaiting := False;
+      end;
+    finally
+      FOutbound.UnlockList;
     end;
   finally
-    FOutbound.UnlockList;
+    ReleaseServer(AItem.Server);
   end;
   if AClosing then
     raise EInvalidOpException.Create('UDP send input is closed');
@@ -856,7 +1068,11 @@ begin
 {$IFDEF STABLE_UDP_SEND_PROFILE}
     AItem.DequeuedAt := ADequeuedAt;
 {$ENDIF}
-    SendQueuedDatagram(AItem);
+    try
+      SendQueuedDatagram(AItem);
+    finally
+      ReleaseServer(AItem.Server);
+    end;
     AItem.Data := nil;
   end;
   FSendBatch.DeleteRange(0, FSendBatch.Count);
@@ -1051,15 +1267,15 @@ begin
   try
 {$IFEND}
     try
-      SendToEndpoint(FServer.Bindings[0], ATarget, ABytes, ACount);
+      SendToEndpoint(AItem.Server.Bindings[0], ATarget, ABytes, ACount);
     except
       on AError: Exception do
       begin
-        TraceHandshake(ATarget, ABytes, ACount, 'send_error', AError);
+        TraceHandshake(ATarget, ABytes, ACount, 'send_error', AItem.Server.Bindings[0].Port, AError);
         raise;
       end;
     end;
-    TraceHandshake(ATarget, ABytes, ACount, 'sent');
+    TraceHandshake(ATarget, ABytes, ACount, 'sent', AItem.Server.Bindings[0].Port);
 {$IFDEF NETEL_RATE_TEST}
     TInterlocked.Add(FRateSentBytes, LinkRateBytes(ACount));
 {$ENDIF}

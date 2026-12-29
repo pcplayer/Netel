@@ -7,7 +7,7 @@ uses
   Daisy.VCL.Button, Daisy.VCL.TextInput, P2P.Comm.Intf, P2P.CommData, P2P.Identity;
 
 type
-  TIdentityOperation = (ioRead, ioGenerate, ioImport);
+  TIdentityOperation = (ioRead, ioGenerate, ioImport, ioExport);
 
   TIdentityPinData = class(TCommData)
   public
@@ -31,6 +31,7 @@ type
   private
     FIdentity: TPeerPublicIdentity;
     FHasKey: Boolean;
+    procedure SavePublicKey(const AIdentity: TPeerPublicIdentity);
     procedure Submit(AOperation: TIdentityOperation; const AIdentity: TPeerPublicIdentity;
       AReplace: Boolean = False; const AConfirmedKey: string = '';
       const AImportPeerId: string = '');
@@ -106,23 +107,43 @@ begin
 end;
 
 {作用：导出本机公钥。使用位置：导出按钮。
- 实现方法：由系统对话框选择文件，写入公开身份 JSON。写入时间：2026-12-02 00:59。}
+ 实现方法：通过原身份 PIN 刷新当前设备身份后再选择文件。写入时间：2026-12-02 00:59。}
 procedure TIdentityFrame.ExportKey(ASender: TObject);
-var
-  AEncoding: TUTF8Encoding;
 begin
-  if not FHasKey then
-    Exit;
-  SaveKey.FileName := PublicKeyFileName(FIdentity);
-  if not SaveKey.Execute then
-    Exit;
-  AEncoding := TUTF8Encoding.Create(False);
-  try
-    TFile.WriteAllText(SaveKey.FileName, FIdentity.Encode, AEncoding);
-    IdentityLabel.Caption := '已导出公钥';
-  finally
-    AEncoding.Free;
+  if FHasKey then
+  begin
+    IdentityLabel.Caption := '正在读取本机设备身份';
+    Submit(ioExport, Default(TPeerPublicIdentity));
   end;
+end;
+
+{作用：保存并反馈实际导出结果。使用位置：本机公开身份返回后。
+ 实现方法：按选定的绝对路径写入并回读核验，显式显示修改时间和设备标识。写入时间：2026-12-28 01:55。}
+procedure TIdentityFrame.SavePublicKey(const AIdentity: TPeerPublicIdentity);
+var
+  APath, ATime: string;
+begin
+  SaveKey.FileName := PublicKeyFileName(AIdentity);
+  if not SaveKey.Execute then
+  begin
+    IdentityLabel.Caption := '已取消导出';
+    Exit;
+  end;
+  APath := ExpandFileName(SaveKey.FileName);
+  try
+    ATime := FormatDateTime('yyyy-mm-dd hh:nn:ss', AIdentity.SaveVerified(APath));
+  except
+    on AError: Exception do
+    begin
+      IdentityLabel.Caption := '公钥导出或核对失败';
+      MessageDlg(IdentityLabel.Caption + sLineBreak + APath + sLineBreak + AError.Message, mtError, [mbOK], 0);
+      Exit;
+    end;
+  end;
+  IdentityLabel.Caption := '公钥已导出并核对 · 修改时间 ' + ATime;
+  MessageDlg(IdentityLabel.Caption + sLineBreak + APath + sLineBreak +
+    'PeerID  ' + GUIDToString(AIdentity.Id) + sLineBreak + '公钥指纹  ' + AIdentity.Fingerprint,
+    mtInformation, [mbOK], 0);
 end;
 
 {作用：读取公钥文件。使用位置：导入按钮。
@@ -217,7 +238,9 @@ begin
     GenerateAction.Caption := '生成密钥';
   end;
   ExportAction.Enabled := FHasKey;
-  if (AResult.ImportPeerId <> '') and Showing then
+  if (AResult.Operation = ioExport) and FHasKey and Showing then
+    SavePublicKey(AResult.Identity)
+  else if (AResult.ImportPeerId <> '') and Showing then
     ImportForPeer(AResult.ImportPeerId);
 end;
 

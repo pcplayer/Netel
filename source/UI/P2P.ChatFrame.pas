@@ -41,6 +41,7 @@ type
     Sequence: Int64;
     IsImage, IsVoice: Boolean;
     Initial, Older, HasOlder, Accepted, CanRename, HasConnectionDetails: Boolean;
+    TextOnly: Boolean;
   end;
 
   TChatTextRow = class(TDaisyChatBubble)
@@ -1421,11 +1422,11 @@ begin
     end;
     FInput.Enabled := AUpdate.Accepted;
     SendAction.Enabled := AUpdate.Accepted;
-    SendImageAction.Enabled := AUpdate.Accepted;
-    CaptureAction.Enabled := AUpdate.Accepted and not FImageSending;
+    SendImageAction.Enabled := AUpdate.Accepted and not AUpdate.TextOnly;
+    CaptureAction.Enabled := AUpdate.Accepted and not AUpdate.TextOnly and not FImageSending;
     RenameAction.Enabled := AUpdate.CanRename;
-    VoiceAction.Enabled := AUpdate.Accepted and Assigned(FCaptureFactory);
-    if not AUpdate.Accepted and (FVoiceMode in [vmHolding, vmFinishing]) then
+    VoiceAction.Enabled := AUpdate.Accepted and not AUpdate.TextOnly and Assigned(FCaptureFactory);
+    if (not AUpdate.Accepted or AUpdate.TextOnly) and (FVoiceMode in [vmHolding, vmFinishing]) then
       CancelVoiceActivity;
     Exit;
   end;

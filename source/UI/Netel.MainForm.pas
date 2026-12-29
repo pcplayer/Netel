@@ -80,6 +80,9 @@ type
     procedure Navigate(ASender: TObject; AIndex: Integer);
     procedure AddFriend(ASender: TObject);
     procedure OpenIdentityPage(const AImportPeerId: string);
+    procedure OpenDevice(const ADevice: TDeviceChoice; AFile: Boolean);
+    procedure ShowAccountInvitation(const AId, ANote: string);
+    procedure ChooseSelfFile;
     procedure AddSelectedPeer(ASender: TObject);
     procedure ImportSelectedKey(ASender: TObject);
     procedure ShowIdentity(ASender: TObject);
@@ -142,6 +145,7 @@ type
     FFriendProfiles: TArray<TPeerProfile>;
     FFriendProfileIndex: TDictionary<string, Integer>;
     FChatAvatarPictures: TObjectDictionary<string, TPicture>;
+    FLastInvitation, FLastDeviceStatus: string;
     FIdentityForm: TNetelIdentityPage;
     FFriendFrame: TFriendRequestsFrame;
     FPeerDatabaseForm: TNetelPeerDatabasePage;
@@ -161,6 +165,8 @@ type
     FContacts: TArray<TContact>;
     FPeerLinks: TArray<TPeerLink>;
     FChats: TArray<TChatInfo>;
+    FSelectedAccount: TChatInfo;
+    FNextAccountRead: UInt64;
     FSelected: string;
     FRestoreSelection: Boolean;
     FUiState: TMemIniFile;
@@ -255,6 +261,10 @@ type
     procedure RefreshFriends(const AView: TCommView);
     procedure ConfirmFriend(const AId, AName: string);
     procedure RefreshHeader;
+    function PeerChat(const APeer: string): TChatInfo;
+    function AccountAnchor(const AChat: TChatInfo): string;
+    function OnlineDevices(const AChat: TChatInfo): Integer;
+    procedure MarkAccountRead(const AId: string; ASequence: Int64);
     function ChatPeer(const AChat: TChatInfo): string;
     function ChatTitle(const AChat: TChatInfo; AIncludeName: Boolean = False): string;
     procedure RenameChat(const AId: string);
@@ -302,23 +312,30 @@ const
   NAV_FILES = 2;
   NAV_BLOG = 3;
   NAV_TOOLS = 4;
+  ACCOUNT_WARNING_CAPTION = '对方的账号可能不可信';
 
 {作用：显示对端认证与加密状态。使用位置：联系人与私聊标题。
  实现方法：将会话快照状态转换为用户可读文案。写入时间：2026-12-02 01:02。}
-function SecurityCaption(AMode: TPeerSecurityMode; APeerAuthenticated: Boolean): string;
+function SecurityCaption(const ALink: TPeerLink): string;
+const
+  FAILURE_CAPTIONS: array[TSecureHandshakeFailure] of string = (
+    '设备协商失败', '对端拒绝握手 · 请查看对端连接日志', '设备握手版本不兼容',
+    '对端通信模式无效', '双方通信模式冲突', '本机设备签名身份不可用',
+    '设备验签失败 · 请核对对方 PeerID 和公钥指纹', '会话密钥建立失败', '会话密钥确认失败');
 begin
-  case AMode of
-    psPlain: Result := '明文 · 对方未认证';
+  case ALink.Security of
+    psPlain: Result := '明文 · 设备未认证';
     psEncrypted:
-      if APeerAuthenticated then
-        Result := '已加密 · 对方已认证'
+      if ALink.PeerAuthenticated then
+        Result := '已加密 · 设备已认证'
       else
-        Result := '已加密 · 对方未认证';
-    psFailed: Result := '协商失败 · 请核对公钥、通信模式或版本';
-    psSignatureFailed: Result := '验签失败 · 请核对对方公钥';
+        Result := '已加密 · 设备未认证';
+    psFailed, psSignatureFailed: Result := FAILURE_CAPTIONS[ALink.HandshakeFailure];
   else
     Result := '正在协商';
   end;
+  if ALink.AccountWarning then
+    Result := Result + ' · ' + ACCOUNT_WARNING_CAPTION;
 end;
 
 {作用：生成好友资料中的连接阶段文字。
@@ -356,8 +373,7 @@ begin
     if FContacts[AIndex].Id = AId then
     begin
       if FContacts[AIndex].Online then
-        Exit(' · ' + SecurityCaption(FPeerLinks[AIndex].Security,
-          FPeerLinks[AIndex].PeerAuthenticated));
+        Exit(' · ' + SecurityCaption(FPeerLinks[AIndex]));
       Break;
     end;
   Result := ' · 离线';
@@ -457,7 +473,7 @@ begin
   FServices := TNetelOwnerServices.Create(QueueDesktopNotice, QueueDesktopFrame,
     QueueRdpNotice, QueueVpnNotice, QueueVpnParameters, QueueVoiceNotice);
   AOwner := FServices;
-  FWorker := TCommWorker.Create(NetelSettings.FileName, not ACheckStartup, AAppVersion, AOwner);
+  FWorker := TCommWorker.Create(NetelSettings.FileName, not ACheckStartup, AAppVersion, AOwner, True);
   FWorker.OnView := RefreshView;
   FWorker.OnError := ShowWorkerError;
   if not ACheckStartup then
@@ -2192,6 +2208,11 @@ begin
     ARemark := FUiState.ReadString('PeerRemarks', FSelectedPeer, '');
   FContactPage.ShowProfile(FSelectedPeer, AName, AProfile.Slogan, ARemark,
     AProfile.Encoded, FSelectedPeerStatus, FSelectedFriendState, AProfile.Name <> '');
+  if FSelectedAccount.Id <> '' then
+  begin
+    FContactPage.FriendButton.Visible := False;
+    FContactPage.NameLabel.Caption := ChatTitle(FSelectedAccount) + ' · 设备 ' + AName;
+  end;
 end;
 
 {作用：提交当前好友的测速。使用位置：资料页测速 Frame。
@@ -2608,6 +2629,7 @@ begin
   if not Assigned(FIdentityForm) then
   begin
     FIdentityForm := TNetelIdentityPage.Create(Self);
+    FIdentityForm.AccountFrame.OnDevice := OpenDevice;
     Mount(FIdentityForm, Content.PageHost);
   end;
   ActivatePage(FIdentityForm);
@@ -2837,7 +2859,10 @@ begin
   Result := Default(TSidebarRow);
   Result.Id := AChat.Id;
   Result.Caption := ChatTitle(AChat);
+  if AChat.UnreadCount > 0 then
+    Result.Caption := Format('[%d] %s', [AChat.UnreadCount, Result.Caption]);
   Result.Pinned := AChat.Pinned;
+  Result.IsAccountChat := AChat.IsAccount;
   Result.LastIncomingSequence := AChat.LastIncomingSequence;
   if AChat.Closed then
     Result.Caption := Result.Caption + '  · 已结束';
@@ -2854,8 +2879,12 @@ begin
       .Replace(#13, ' ').Replace(#10, ' ').Replace(#9, ' '));
   if AChat.LastMessage.Outgoing then
     Result.Subtitle := '我：' + Result.Subtitle
+  else if AChat.LastMessage.SenderName <> '' then
+    Result.Subtitle := AChat.LastMessage.SenderName + '：' + Result.Subtitle
   else if AChat.IsGroup then
     Result.Subtitle := DescribePeer(AChat.LastMessage.Sender) + '：' + Result.Subtitle;
+  if AChat.DeliveryText <> '' then
+    Result.Subtitle := '[' + AChat.DeliveryText + '] ' + Result.Subtitle;
   AStoredAt := AChat.LastMessage.StoredAt;
   if AStoredAt <= 0 then
     Exit;
@@ -2869,13 +2898,74 @@ begin
     Result.TimeText := FormatDateTime('yyyy/m/d', AStoredAt);
 end;
 
+{作用：定位设备所属的好友账号。使用位置：联系人和旧会话入口。
+ 实现方法：只匹配已关联的账号私聊，排除群成员及本人设备。写入时间：2026-12-29 01:21。}
+function TP2PMainForm.PeerChat(const APeer: string): TChatInfo;
+var
+  AChat: TChatInfo;
+begin
+  for AChat in FChats do
+    if AChat.IsAccount and not AChat.IsGroup and (AChat.FriendRevision > 0) and
+      (IndexText(APeer, AChat.Members) >= 0) then
+      Exit(AChat);
+  Result := Default(TChatInfo);
+end;
+
+{作用：选择联系人资料所对应的设备。使用位置：联系人聚合。
+ 实现方法：优先保留原设备好友，其次按稳定标识选择，不随在线状态改换操作对象。写入时间：2026-12-29 01:21。}
+function TP2PMainForm.AccountAnchor(const AChat: TChatInfo): string;
+var
+  AIndex: Integer;
+  AFriend: Boolean;
+begin
+  Result := '';
+  AFriend := False;
+  for AIndex := 0 to High(FContacts) do
+    if (IndexText(FContacts[AIndex].Id, AChat.Members) >= 0) and
+      ((Result = '') or (not AFriend and FPeerLinks[AIndex].IsFriend) or
+      ((AFriend = FPeerLinks[AIndex].IsFriend) and (CompareStr(FContacts[AIndex].Id, Result) < 0))) then
+    begin
+      Result := FContacts[AIndex].Id;
+      AFriend := FPeerLinks[AIndex].IsFriend;
+    end;
+end;
+
+{作用：统计可用于账号聊天的在线设备。使用位置：联系人和会话标题。
+ 实现方法：只计入已认证、无账号告警的有效名单成员。写入时间：2026-12-29 01:21。}
+function TP2PMainForm.OnlineDevices(const AChat: TChatInfo): Integer;
+var
+  AIndex: Integer;
+begin
+  Result := 0;
+  for AIndex := 0 to High(FContacts) do
+    if FContacts[AIndex].Online and FPeerLinks[AIndex].PeerAuthenticated and
+      not FPeerLinks[AIndex].AccountWarning and (IndexText(FContacts[AIndex].Id, AChat.Members) >= 0) then
+      Inc(Result);
+end;
+
+{作用：同步已显示的账号消息。使用位置：前台会话刷新。
+ 实现方法：捕获本次会话和已加载上界，通讯线程按原消息编号同步。写入时间：2026-12-29 01:21。}
+procedure TP2PMainForm.MarkAccountRead(const AId: string; ASequence: Int64);
+begin
+  FNextAccountRead := GetTickCount64 + 500;
+  SubmitUiCommand(
+    {作用：本机标读。使用位置：通讯线程。
+     实现方法：仅处理当前账号仍可读取的会话。写入时间：2026-12-29 01:21。}
+    procedure(const ACore: TP2PApplication)
+    begin
+      if Assigned(ACore.Accounts) then
+        ACore.Accounts.ReadThrough(AId, ASequence);
+    end, False);
+end;
+
 {作用：更新会话和联系人列表快照。使用位置：启动、选择改变或 Worker 快照更新。
  实现方法：发布好友和在线用户的列表行，按 GUID 恢复选择并更新右侧详情。
  写入时间：2026-12-05 00:24（补注）。}
 procedure TP2PMainForm.RefreshLists;
 var
   AStatus: string;
-  AIndex, AVisibleCount: Integer;
+  AIndex, AVisibleCount, AOnline: Integer;
+  AAccount: TChatInfo;
   AView: TCommView;
   ALink: TPeerLink;
   ARequest: TFriendRequest;
@@ -2886,7 +2976,12 @@ begin
   AView := FWorker.Snapshot;
   FContacts := AView.Contacts;
   FPeerLinks := AView.PeerLinks;
-  FChats := AView.Chats;
+  FChats := Copy(AView.Chats);
+  for AIndex := 0 to High(FChats) do
+    if not FChats[AIndex].IsAccount and not FChats[AIndex].IsGroup and
+      (IndexText(ChatPeer(FChats[AIndex]), AView.InactivePeers) >= 0) then
+      FChats[AIndex].Closed := True;
+  FSelectedAccount := Default(TChatInfo);
   FSelectedFriendState := cfsUnconfirmed;
   FSelectedPeerOnline := False;
   FSelectedPeerForcePlain := False;
@@ -2900,7 +2995,15 @@ begin
   for AIndex := 0 to High(FContacts) do
   begin
     ALink := FPeerLinks[AIndex];
-    if not ALink.IsFriend and not FContacts[AIndex].Online then
+    if IndexText(FContacts[AIndex].Id, AView.InactivePeers) >= 0 then
+      Continue;
+    AAccount := PeerChat(FContacts[AIndex].Id);
+    if AAccount.Id <> '' then
+    begin
+      if AccountAnchor(AAccount) <> FContacts[AIndex].Id then
+        Continue;
+    end
+    else if not ALink.IsFriend and not FContacts[AIndex].Online then
       Continue;
     if ALink.Kind in [plLanDirect, plWanDirect, plRelayed] then
     begin
@@ -2915,7 +3018,7 @@ begin
           AStatus := AStatus + '（已打洞）'
         else
           AStatus := AStatus + '（未打洞）';
-      AStatus := AStatus + ' · ' + SecurityCaption(ALink.Security, ALink.PeerAuthenticated);
+      AStatus := AStatus + ' · ' + SecurityCaption(ALink);
       if ALink.Stages <> [] then
         AStatus := AStatus + ' · ' + PeerConnectionStageCaption(ALink.Stages);
     end
@@ -2931,11 +3034,22 @@ begin
     AUpdate.Contacts[AVisibleCount].IsFriend := ALink.IsFriend;
     AUpdate.Contacts[AVisibleCount].PeerAuthenticated :=
       FContacts[AIndex].Online and ALink.PeerAuthenticated;
+    if AAccount.Id <> '' then
+    begin
+      AOnline := OnlineDevices(AAccount);
+      AUpdate.Contacts[AVisibleCount].SortCaption := ChatTitle(AAccount);
+      AUpdate.Contacts[AVisibleCount].Caption := ChatTitle(AAccount) +
+        Format(' · %d/%d 在线', [AOnline, Length(AAccount.Members)]);
+      AUpdate.Contacts[AVisibleCount].IsFriend := True;
+      AUpdate.Contacts[AVisibleCount].PeerAuthenticated := AOnline > 0;
+      AStatus := Format('账号 %d/%d 在线 · 当前设备 ', [AOnline, Length(AAccount.Members)]) + AStatus;
+    end;
     SetSidebarAvatar(AUpdate.Contacts[AVisibleCount], FContacts[AIndex].Id);
     Inc(AVisibleCount);
     if FContacts[AIndex].Id = FSelectedPeer then
     begin
       AUpdate.PeerId := FSelectedPeer;
+      FSelectedAccount := AAccount;
       FSelectedPeerStatus := AStatus;
       FSelectedPeerOnline := FContacts[AIndex].Online;
       FSelectedPeerForcePlain := ALink.ForcePlain;
@@ -2975,7 +3089,8 @@ begin
   ContactViewSharesAction.Enabled := ContactSendFileAction.Enabled;
   ContactShareScreenAction.Enabled := ContactSendFileAction.Enabled;
   RefreshVpnActions;
-  ContactDeleteFriendAction.Enabled := FSelectedFriendState = cfsConfirmed;
+  ContactDeleteFriendAction.Enabled := ((FSelectedAccount.Id = '') and (FSelectedFriendState = cfsConfirmed)) or
+    ((FSelectedAccount.Id <> '') and AView.AccountManager);
   ContactSecurityAction.Enabled := FSelectedFriendState = cfsConfirmed;
   if FSelectedPeerForcePlain then
     ContactSecurityAction.Caption := '调试：恢复自动协商'
@@ -2993,11 +3108,12 @@ var
   AUpdate: TChatPinData;
   AData: ICommData;
   APin: ICommReceiver;
-  AOwner, APeerFound, AGroupVoice: Boolean;
+  AOwner, APeerFound, AGroupVoice, ACanLeave: Boolean;
   AMember, APeer: string;
   AIndex: Integer;
 begin
   AOwner := False;
+  ACanLeave := False;
   ShowBoardAction.Enabled := False;
   AGroupVoice := False;
   Content.DesktopButton.Enabled := False;
@@ -3015,10 +3131,12 @@ begin
         AFrame.DraftPeer := '';
         Break;
       end;
-    ShowBoardAction.Enabled := not AChat.Closed;
-    AGroupVoice := AChat.IsGroup and not AChat.Closed;
-    Content.DesktopButton.Enabled := not AChat.Closed;
-    AOwner := not AChat.Closed and AChat.IsGroup and (AChat.Owner = FLocalProfile.PeerId);
+    ShowBoardAction.Enabled := not AChat.Closed and not AChat.IsAccount;
+    AGroupVoice := AChat.IsGroup and not AChat.Closed and not AChat.IsAccount;
+    Content.DesktopButton.Enabled := not AChat.Closed and not AChat.IsAccount;
+    AOwner := not AChat.Closed and AChat.IsGroup and
+      (AChat.CanManageAccountGroup or ((not AChat.IsAccount) and (AChat.Owner = FLocalProfile.PeerId)));
+    ACanLeave := AOwner or AChat.CanLeaveAccountGroup;
     AUpdate := TChatPinData.Create;
     AData := AUpdate;
     AUpdate.Kind := cpHeader;
@@ -3026,20 +3144,48 @@ begin
     AUpdate.ChatId := AChat.Id;
     AUpdate.Text := '  ' + ChatTitle(AChat, True);
     AUpdate.Accepted := not AChat.Closed;
+    AUpdate.TextOnly := AChat.IsAccount;
     AUpdate.CanRename := AUpdate.Accepted and (AFrame.DraftPeer = '') and
-      (not AChat.IsGroup or AOwner);
+      (AOwner or (not AChat.IsGroup and not AChat.IsAccount));
     if AChat.IsGroup then
     begin
       AUpdate.Text := AUpdate.Text + Format('  · %d 位成员', [Length(AChat.Members)]);
-      if not AChat.Closed then
+      if AChat.IsAccount then
+      begin
+        SetLength(AUpdate.GroupMembers, Length(AChat.Members));
+        for AIndex := 0 to High(AChat.Members) do
+        begin
+          AUpdate.GroupMembers[AIndex].Guid := AChat.Members[AIndex];
+          AUpdate.GroupMembers[AIndex].Name := AChat.AccountMemberNames[AIndex];
+        end;
+      end
+      else if not AChat.Closed then
       begin
         AUpdate.GroupSecurity := AChat.GroupSecurity;
         AUpdate.GroupMembers := GroupMemberRows(AChat.Members, FContacts,
           FLocalProfile.PeerId, FLocalProfile.Name, DescribePeer);
       end;
+      if not AChat.IsAccount then
+        for AMember in AChat.Members do
+          AUpdate.Hint := AUpdate.Hint + DescribePeer(AMember) +
+            PeerSecurityCaption(AMember) + sLineBreak;
+    end
+    else if AChat.IsAccount then
+    begin
+      if AChat.FriendRevision > 0 then
+        AUpdate.Text := AUpdate.Text + Format(' · %d/%d 设备在线', [OnlineDevices(AChat), Length(AChat.Members)]);
+      if AChat.DeliveryText <> '' then
+        AUpdate.Text := AUpdate.Text + ' · ' + AChat.DeliveryText;
       for AMember in AChat.Members do
-        AUpdate.Hint := AUpdate.Hint + DescribePeer(AMember) +
-          PeerSecurityCaption(AMember) + sLineBreak;
+        AUpdate.Hint := AUpdate.Hint + DescribePeer(AMember) + '  ' + AMember + sLineBreak;
+      SendChatFileAction.Enabled := not AChat.Closed and
+        (IndexText(FLocalProfile.PeerId, AChat.Members) >= 0) and (Length(AChat.Members) > 1);
+      for AIndex := 0 to High(FPeerLinks) do
+        if FPeerLinks[AIndex].AccountWarning and (IndexText(FContacts[AIndex].Id, AChat.Members) >= 0) then
+        begin
+          AUpdate.Text := AUpdate.Text + ' · ' + ACCOUNT_WARNING_CAPTION;
+          Break;
+        end;
     end
     else
     begin
@@ -3058,8 +3204,7 @@ begin
             AUpdate.Text := AUpdate.Text + '  · 在线';
             if AIndex < Length(FPeerLinks) then
             begin
-              AUpdate.Text := AUpdate.Text + ' · ' + SecurityCaption(FPeerLinks[AIndex].Security,
-                FPeerLinks[AIndex].PeerAuthenticated);
+              AUpdate.Text := AUpdate.Text + ' · ' + SecurityCaption(FPeerLinks[AIndex]);
               case FPeerLinks[AIndex].Kind of
                 plLanDirect: AUpdate.Hint := '局域网直连';
                 plWanDirect:
@@ -3071,8 +3216,7 @@ begin
               end;
               if AUpdate.Hint <> '' then
                 AUpdate.Hint := AUpdate.Hint + sLineBreak;
-              AUpdate.Hint := AUpdate.Hint + SecurityCaption(FPeerLinks[AIndex].Security,
-                FPeerLinks[AIndex].PeerAuthenticated);
+              AUpdate.Hint := AUpdate.Hint + SecurityCaption(FPeerLinks[AIndex]);
             end;
           end
           else if (AIndex < Length(FPeerLinks)) and
@@ -3092,10 +3236,10 @@ begin
   GroupVoiceAction.Enabled := AGroupVoice and not FVoiceBusy and not FClosing;
   InviteAction.Enabled := AOwner;
   RemoveAction.Enabled := AOwner;
-  LeaveAction.Enabled := AOwner;
+  LeaveAction.Enabled := ACanLeave;
   Content.InviteButton.Visible := AOwner;
   Content.RemoveButton.Visible := AOwner;
-  Content.LeaveButton.Visible := AOwner;
+  Content.LeaveButton.Visible := ACanLeave;
 end;
 
 {作用：临时切换所选好友的通信模式。使用位置：好友资料页的调试按钮。
@@ -3143,12 +3287,20 @@ var
   APeer, AName, AOriginalLabel: string;
 begin
   Result := AChat.Title;
-  if AChat.IsGroup then
+  if AChat.IsAccount and not AChat.IsGroup and (AChat.FriendRevision > 0) and Assigned(FUiState) then
+  begin
+    AName := FUiState.ReadString('PeerRemarks', AccountAnchor(AChat), '');
+    if AName <> '' then
+      Result := AName;
+  end;
+  if AChat.IsGroup or AChat.IsAccount then
     Exit;
   APeer := ChatPeer(AChat);
   AName := PeerLabel(APeer, AIncludeName, AOriginalLabel);
   if (AName <> '') and (AName <> APeer) then
     Result := AName;
+  if PeerChat(APeer).Id <> '' then
+    Result := '设备 · ' + Result;
 end;
 
 {作用：编辑群名或本机好友备注。使用位置：标题编辑请求。
@@ -3163,14 +3315,14 @@ begin
     begin
       if AChat.IsGroup then
       begin
-        if AChat.Owner <> FLocalProfile.PeerId then
+        if not AChat.CanManageAccountGroup and (AChat.IsAccount or (AChat.Owner <> FLocalProfile.PeerId)) then
           Exit;
         AName := AChat.Title;
         if InputQuery('编辑群名', '群名', AName) then
           FWorker.Submit(
             procedure(const ACore: TP2PApplication)
             begin
-              ACore.Chat.RenameGroup(AId, AName);
+              ACore.RenameConversationGroup(AId, AName);
             end);
       end
       else if Assigned(FUiState) then
@@ -3284,7 +3436,7 @@ var
   AChat: TChatInfo;
 begin
   for AChat in FChats do
-    if AChat.Id = AChatId then
+    if (AChat.Id = AChatId) and not AChat.IsAccount then
     begin
       if MessageDlg('删除「' + ChatTitle(AChat) + '」及该会话在本机的聊天记录？',
         mtConfirmation, [mbYes, mbNo], 0, mbNo) <> mrYes then
@@ -3355,10 +3507,18 @@ procedure TP2PMainForm.ReadHistory(const AId: string; ABefore: Int64; AOlder: Bo
 var
   AAfter: Int64;
   AFrame: TChatFrame;
+  AChat: TChatInfo;
+  AAccountName: string;
 begin
   if FClosing or not FChatFrames.TryGetValue(AId, AFrame) or AFrame.Pending then
     Exit;
   AAfter := AFrame.Newest;
+  for AChat in FChats do
+    if (AChat.Id = AId) and AChat.IsAccount and not AChat.IsGroup then
+    begin
+      AAccountName := AChat.Title;
+      Break;
+    end;
   FWorker.Submit(
     procedure(const ACore: TP2PApplication)
     var
@@ -3369,10 +3529,10 @@ begin
       AErrorText: string;
     begin
       try
-        AReadVersion := ACore.Chat.Version;
+        AReadVersion := ACore.ConversationVersion;
         ACursor := ABefore;
         repeat
-          APage := ACore.Chat.History(AId, ACursor, PageSize);
+          APage := ACore.ConversationHistory(AId, ACursor, PageSize);
           if AOlder or (AAfter = 0) then
           begin
             AItems := APage;
@@ -3419,6 +3579,13 @@ begin
             AUpdate.Rows[ARow].Text := AItems[ARow].Body;
             AUpdate.Rows[ARow].SenderId := AItems[ARow].Sender;
             AUpdate.Rows[ARow].SenderName := DescribePeer(AItems[ARow].Sender);
+            if AItems[ARow].SenderName <> '' then
+              AUpdate.Rows[ARow].SenderName := AItems[ARow].SenderName;
+            if AAccountName <> '' then
+              if AItems[ARow].Outgoing then
+                AUpdate.Rows[ARow].SenderName := '我'
+              else
+                AUpdate.Rows[ARow].SenderName := AAccountName;
             AUpdate.Rows[ARow].Outgoing := AItems[ARow].Outgoing;
             AUpdate.Rows[ARow].Kind := AItems[ARow].Kind;
             if AItems[ARow].Outgoing then
@@ -3492,7 +3659,7 @@ end;
   Method: Pass a peer ID to the worker and select the resulting conversation. }
 procedure TP2PMainForm.OpenPrivate(ASender: TObject);
 var
-  APeer, AId: string;
+  APeer, AId, ADevice: string;
   AChat: TChatInfo;
 begin
   APeer := SelectedPeer;
@@ -3503,6 +3670,14 @@ begin
   end;
   AId := TDirectChatSession.SharedId(FLocalProfile.PeerId, APeer);
   ShowMessages(nil);
+  for AChat in FChats do
+    if AChat.IsAccount and not AChat.IsGroup then
+      for ADevice in AChat.Members do
+        if ADevice = APeer then
+        begin
+          SelectChat(AChat.Id);
+          Exit;
+        end;
   for AChat in FChats do
     if AChat.Id = AId then
     begin
@@ -3530,7 +3705,7 @@ begin
     var
       AId: string;
     begin
-      AId := ACore.Chat.CreateGroup(ATitle);
+      AId := ACore.CreateConversationGroup(ATitle);
       TThread.Queue(AWorker,
         procedure
         begin
@@ -3547,21 +3722,50 @@ end;
 function TP2PMainForm.ChooseGroupPeer(AInvite: Boolean): string;
 var
   ADialog: TNetelGroupPeerDialog;
-  AChat: TChatInfo;
+  AChat, ASelectedChat: TChatInfo;
   APeer: TContact;
   AId, ATitle, AEmptyText, ADisplayName: string;
   AOptions, ALabels, ASearchNames, AMembers: TArray<string>;
   AIndex: Integer;
 begin
   Result := '';
+  ASelectedChat := Default(TChatInfo);
   for AChat in FChats do
     if AChat.Id = FSelected then
     begin
       AMembers := AChat.Members;
+      ASelectedChat := AChat;
       Break;
     end;
 
-  if AInvite then
+  if ASelectedChat.IsAccount then
+  begin
+    if AInvite then
+    begin
+      ATitle := '选择要邀请的账号';
+      AEmptyText := '没有可邀请的账号。请先导入好友的账号资料。';
+      for AChat in FChats do
+        if AChat.IsAccount and not AChat.IsGroup and (Length(AChat.Members) > 0) and
+          (IndexText(AChat.OtherAccountId, AMembers) < 0) then
+        begin
+          AOptions := AOptions + [AChat.Members[0]];
+          ALabels := ALabels + [AChat.Title + ' · ' + AChat.OtherAccountId];
+        end;
+    end
+    else
+    begin
+      ATitle := '选择要移除的账号';
+      AEmptyText := '群里没有可移除的账号。';
+      for AIndex := 0 to High(AMembers) do
+        if AMembers[AIndex] <> ASelectedChat.Owner then
+        begin
+          AOptions := AOptions + [AMembers[AIndex]];
+          ALabels := ALabels + [ASelectedChat.AccountMemberNames[AIndex] + ' · ' + AMembers[AIndex]];
+        end;
+    end;
+    ASearchNames := ALabels;
+  end
+  else if AInvite then
   begin
     ATitle := '选择要邀请的联系人';
     AEmptyText := '没有可邀请的联系人。请先添加联系人，或确认联系人是否已在群里。';
@@ -3583,17 +3787,20 @@ begin
     Exit;
   end;
 
-  SetLength(ALabels, Length(AOptions));
-  if AInvite then
-    SetLength(ASearchNames, Length(AOptions));
-  for AIndex := 0 to High(AOptions) do
+  if not ASelectedChat.IsAccount then
   begin
-    AId := AOptions[AIndex];
+    SetLength(ALabels, Length(AOptions));
     if AInvite then
-      ASearchNames[AIndex] := PeerLabel(AId, True, ADisplayName)
-    else
-      ADisplayName := DescribePeer(AId);
-    ALabels[AIndex] := ADisplayName + ' · ' + AId;
+      SetLength(ASearchNames, Length(AOptions));
+    for AIndex := 0 to High(AOptions) do
+    begin
+      AId := AOptions[AIndex];
+      if AInvite then
+        ASearchNames[AIndex] := PeerLabel(AId, True, ADisplayName)
+      else
+        ADisplayName := DescribePeer(AId);
+      ALabels[AIndex] := ADisplayName + ' · ' + AId;
+    end;
   end;
   ADialog := TNetelGroupPeerDialog.Create(Self);
   try
@@ -3637,7 +3844,7 @@ begin
     SubmitUiCommand(
       procedure(const ACore: TP2PApplication)
       begin
-        ACore.Chat.RemoveMember(AId, APeer);
+        ACore.RemoveConversationMember(AId, APeer);
       end, True);
 end;
 
@@ -3645,16 +3852,21 @@ end;
   Method: Submit the selected ID after the local dialog. }
 procedure TP2PMainForm.Leave(ASender: TObject);
 var
-  AId: string;
+  AId, AQuestion: string;
+  AChat: TChatInfo;
 begin
   if not CanSubmitUiCommand(True) then
     Exit;
   AId := FSelected;
-  if MessageDlg('离群将解散此群聊。继续吗？', mtConfirmation, [mbYes, mbNo], 0) = mrYes then
+  AQuestion := '离群将解散此群聊。继续吗？';
+  for AChat in FChats do
+    if (AChat.Id = AId) and AChat.CanLeaveAccountGroup then
+      AQuestion := '本账号的所有设备都将退出此群。继续吗？';
+  if MessageDlg(AQuestion, mtConfirmation, [mbYes, mbNo], 0) = mrYes then
     SubmitUiCommand(
       procedure(const ACore: TP2PApplication)
       begin
-        ACore.Chat.LeaveGroup(AId);
+        ACore.LeaveConversationGroup(AId);
       end, True);
 end;
 
@@ -3766,10 +3978,8 @@ begin
           ACount := ACore.Chat.SendImage(AId, ADraftPeer, AAttachment)
         else if AIsVoice then
           ACount := ACore.Chat.SendVoice(AId, ADraftPeer, AAttachment)
-        else if ADraftPeer = '' then
-          ACount := ACore.Chat.SendText(AId, AText)
         else
-          ACount := ACore.Chat.SendDirectText(ADraftPeer, AText);
+          ACount := ACore.SendConversationText(AId, ADraftPeer, AText);
         if ACount = 0 then
           AFailure := '已保存在本机，等待对方上线同步';
       except
@@ -3849,6 +4059,20 @@ begin
   end;
   ApplyLocalProfile(AView.LocalProfile);
   RefreshTray(AView);
+  if Assigned(FIdentityForm) and FIdentityForm.AccountFrame.Showing then
+    FIdentityForm.AccountFrame.UpdateDevices(AView);
+  if AView.AccountStatus <> FLastDeviceStatus then
+  begin
+    FLastDeviceStatus := AView.AccountStatus;
+    if FLastDeviceStatus <> '' then
+      FStatus.Caption := FLastDeviceStatus;
+  end;
+  if (AView.InviteId <> '') and (AView.InviteId <> FLastInvitation) and (Application.ModalLevel = 0) then
+  begin
+    FLastInvitation := AView.InviteId;
+    ShowAccountInvitation(AView.InviteId, AView.InviteNote);
+    Exit;
+  end;
   if not FUpdateReady then
   begin
     FUpdateReady := True;
@@ -3912,7 +4136,9 @@ begin
         (FPeerLinks[AIndex].Stages <> AView.PeerLinks[AIndex].Stages) or
         (FPeerLinks[AIndex].HolePunched <> AView.PeerLinks[AIndex].HolePunched) or
         (FPeerLinks[AIndex].Security <> AView.PeerLinks[AIndex].Security) or
+        (FPeerLinks[AIndex].HandshakeFailure <> AView.PeerLinks[AIndex].HandshakeFailure) or
         (FPeerLinks[AIndex].PeerAuthenticated <> AView.PeerLinks[AIndex].PeerAuthenticated) or
+        (FPeerLinks[AIndex].AccountWarning <> AView.PeerLinks[AIndex].AccountWarning) or
         (FPeerLinks[AIndex].IsFriend <> AView.PeerLinks[AIndex].IsFriend) or
         (FPeerLinks[AIndex].ForcePlain <> AView.PeerLinks[AIndex].ForcePlain) then
       begin
@@ -3922,6 +4148,15 @@ begin
       end;
   if ARefreshHeader then
     RefreshHeader;
+  if Application.Active and (GetTickCount64 >= FNextAccountRead) and
+    FChatFrames.TryGetValue(FSelected, AFrame) and AFrame.Showing and not AFrame.Pending and
+    (AFrame.Newest > 0) then
+    for AChat in FChats do
+      if (AChat.Id = FSelected) and (AChat.UnreadCount > 0) then
+      begin
+        MarkAccountRead(AChat.Id, AFrame.Newest);
+        Break;
+      end;
   RefreshFriends(AView);
   RefreshFileTransfers;
   if (FStableForm <> nil) and FStableForm.Visible and
@@ -3975,6 +4210,121 @@ begin
   FBlogMenu.ChooseItem(0);
 end;
 
+{作用：提示目标用户确认邀请。使用位置：主界面收到新邀请时。
+ 实现方法：捕获邀请编号，关闭窗口保留账号页的待处理项。写入时间：2026-12-28 03:02。}
+procedure TP2PMainForm.ShowAccountInvitation(const AId, ANote: string);
+var
+  ADialog: TForm;
+  AIndex, AResult: Integer;
+  AButton: TButton;
+  AAccept: Boolean;
+  AInvite: string;
+begin
+  AInvite := AId;
+  ADialog := CreateMessageDialog(ANote + sLineBreak + '保留本机账号及历史，不合并聊天记录。',
+    mtConfirmation, [mbYes, mbNo, mbCancel], mbCancel);
+  try
+    ADialog.Caption := '加入账号';
+    for AIndex := 0 to ADialog.ComponentCount - 1 do
+      if ADialog.Components[AIndex] is TButton then
+      begin
+        AButton := TButton(ADialog.Components[AIndex]);
+        case AButton.ModalResult of
+          mrYes: AButton.Caption := '加入';
+          mrNo: AButton.Caption := '拒绝';
+          mrCancel: AButton.Caption := '稍后';
+        end;
+      end;
+    AResult := ADialog.ShowModal;
+  finally
+    ADialog.Free;
+  end;
+  if not (AResult in [mrYes, mrNo]) or not CanSubmitUiCommand(True) then
+    Exit;
+  AAccept := AResult = mrYes;
+  SubmitUiCommand(
+    {作用：提交单次决定。使用位置：邀请提示。
+     实现方法：由通讯线程复查邀请。写入时间：2026-12-28 03:02。}
+    procedure(const ACore: TP2PApplication)
+    begin
+      if Assigned(ACore.Accounts) then
+        ACore.Accounts.DecideOnline(AInvite, AAccept);
+    end, True);
+end;
+
+{作用：向本账号其他设备发送文件或打开独立私聊。使用位置：我的设备。
+ 实现方法：保存选定设备及其授权，投递使用原 Peer 和文件服务。写入时间：2026-12-28 03:02。}
+procedure TP2PMainForm.OpenDevice(const ADevice: TDeviceChoice; AFile: Boolean);
+var
+  ADialog: TOpenDialog;
+  APath, APeer, AToken: string;
+begin
+  if not CanSubmitUiCommand(True) then
+    Exit;
+  if not ADevice.Online then
+  begin
+    MessageDlg('目标设备离线或未认证。', mtInformation, [mbOK], 0);
+    Exit;
+  end;
+  APeer := ADevice.Peer;
+  AToken := ADevice.Token;
+  if not AFile then
+  begin
+    ShowMessages(nil);
+    SelectChat(TDirectChatSession.SharedId(FLocalProfile.PeerId, APeer), APeer);
+    Exit;
+  end;
+  ADialog := TOpenDialog.Create(Self);
+  try
+    ADialog.Title := '发送文件给 ' + ADevice.LabelText;
+    ADialog.Options := ADialog.Options + [ofFileMustExist, ofPathMustExist];
+    if not ADialog.Execute(Handle) then
+      Exit;
+    APath := ADialog.FileName;
+  finally
+    ADialog.Free;
+  end;
+  if SubmitUiCommand(
+    {作用：创建指定设备任务。使用位置：文件选择完成后。
+     实现方法：重查证书及当前连接。写入时间：2026-12-28 03:02。}
+    procedure(const ACore: TP2PApplication)
+    begin
+      ACore.SendDeviceFile(APeer, AToken, APath);
+    end, True) then
+    ShowFileTransfers(nil);
+end;
+
+{作用：选择本账号收件设备。使用位置：发给自己的文件按钮。
+ 实现方法：持有一份快照，单目标直接选择。写入时间：2026-12-28 03:02。}
+procedure TP2PMainForm.ChooseSelfFile;
+var
+  AChoices: TArray<TDeviceChoice>;
+  AChoice: TDeviceChoice;
+  ALabels: TArray<string>;
+  ADialog: TNetelGroupPeerDialog;
+  AIndex: Integer;
+begin
+  if not CanSubmitUiCommand(True) then
+    Exit;
+  AChoices := FWorker.Snapshot.AccountDevices;
+  if Length(AChoices) = 0 then
+    Exit;
+  AIndex := 0;
+  if Length(AChoices) > 1 then
+  begin
+    for AChoice in AChoices do
+      ALabels := ALabels + [AChoice.LabelText];
+    ADialog := TNetelGroupPeerDialog.Create(Self);
+    try
+      AIndex := ADialog.Choose('选择收件设备', ALabels, ALabels);
+    finally
+      ADialog.Free;
+    end;
+  end;
+  if AIndex >= 0 then
+    OpenDevice(AChoices[AIndex], True);
+end;
+
 {作用：发送文件给当前私聊对端。使用位置：文件菜单。
  实现方法：复用传输窗口的发送入口，并传入当前会话对端 ID。写入时间：2026-11-29 12:00。}
 procedure TP2PMainForm.SendChatFile(ASender: TObject);
@@ -3987,6 +4337,11 @@ begin
   for AChat in FChats do
     if AChat.Id = FSelected then
     begin
+      if AChat.IsAccount then
+      begin
+        ChooseSelfFile;
+        Exit;
+      end;
       APeer := ChatPeer(AChat);
       if APeer <> '' then
       begin
@@ -4049,18 +4404,29 @@ end;
  实现方法：确认后把目标 GUID 交给通讯所有者，由新快照刷新列表。写入时间：2026-12-06 22:16。}
 procedure TP2PMainForm.DeleteContactFriend(ASender: TObject);
 var
-  APeerId: string;
+  APeerId, AOwner, AQuestion: string;
+  AAccount: TChatInfo;
 begin
   if not ContactDeleteFriendAction.Enabled or not Assigned(FWorker) then
     Exit;
   APeerId := FSelectedPeer;
-  if MessageDlg('确定删除好友「' + DescribePeer(APeerId) + '」吗？',
+  AAccount := FSelectedAccount;
+  AOwner := FWorker.Snapshot.AccountId;
+  if AAccount.Id <> '' then
+    AQuestion := '删除账号好友「' + ChatTitle(AAccount) + '」？将停止所有设备的账号私聊和自动介绍，' +
+      '保留历史。可从账号好友菜单手动恢复。'
+  else
+    AQuestion := '确定删除好友「' + DescribePeer(APeerId) + '」吗？';
+  if MessageDlg(AQuestion,
     mtConfirmation, [mbYes, mbNo], 0, mbNo) <> mrYes then
     Exit;
   FWorker.Submit(
     procedure(const ACore: TP2PApplication)
     begin
-      ACore.RemoveFriend(APeerId);
+      if AAccount.Id <> '' then
+        ACore.Accounts.ChangeFriend(AOwner, AAccount.OtherAccountId, AAccount.FriendRevision, True, False)
+      else
+        ACore.RemoveFriend(APeerId);
       FServices.Desktop.RevokeGrant(APeerId, False);
     end);
 end;

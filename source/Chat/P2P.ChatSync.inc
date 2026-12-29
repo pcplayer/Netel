@@ -56,7 +56,8 @@ begin
   end;
   Result := not AInfo.Closed and TGroupChatSession.HasMember(AInfo.Members, APeer) and
     TGroupChatSession.HasMember(AInfo.Members, FId) and
-    (AInfo.IsGroup or (IsProfilePeer(APeer) and (AChat = TDirectChatSession.SharedId(FId, APeer))));
+    (AInfo.IsGroup or (IsProfilePeer(APeer) and (AChat = TDirectChatSession.SharedId(FId, APeer)) and
+      (not Assigned(FAllowDirect) or FAllowDirect(APeer))));
 end;
 
 {作用：唤醒同步。使用位置：好友及通道就绪。实现方法：合并短时间内的上线通知。写入时间：2026-12-23 22:44。}

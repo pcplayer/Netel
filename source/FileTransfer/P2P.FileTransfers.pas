@@ -70,6 +70,7 @@ type
     FSessions: ISessionManager;
     FAnomalies: TStableAnomalies;
     FOnInviteTrace: TFileInviteTrace;
+    FAllowSend, FReadyToSend: TFunc<string, string, Boolean>;
     FOnRemovalNotice: TFileRemovalNotice;
     procedure TraceInvite(const AEvent: string; ATask: TFileTask);
     procedure AddSend(const APeerId, APath, AId, AShareFolder: string);
@@ -108,6 +109,9 @@ type
     property OnInviteTrace: TFileInviteTrace write FOnInviteTrace;
     function Snapshot: TArray<TFileTaskSnapshot>;
     procedure SendFile(const APeerId, APath: string);
+    property AllowSend: TFunc<string, string, Boolean> write FAllowSend;
+    property ReadyToSend: TFunc<string, string, Boolean> write FReadyToSend;
+    procedure SendWithId(const APeerId, APath, AId: string);
     procedure SendSharedFile(const APeerId, AFolder, AName, AId: string);
     procedure ExpectDownload(const APeerId, AName, APath, AId: string;
       const ADigest: string = ''; ASize: Int64 = 0);
@@ -700,6 +704,13 @@ end;
 procedure TFileTransfers.SendFile(const APeerId, APath: string);
 begin
   AddSend(APeerId, APath, NewId, '');
+end;
+
+{作用：按预留编号发送。使用位置：应用层需要关联授权的文件任务。
+ 实现方法：复用普通发送和检查点。写入时间：2026-12-28 02:55。}
+procedure TFileTransfers.SendWithId(const APeerId, APath, AId: string);
+begin
+  AddSend(APeerId, APath, AId, '');
 end;
 
 {作用：以下载方提供的关联编号启动普通发送。使用位置：授权下载队列。
@@ -1304,6 +1315,22 @@ begin
       ATask.RateAt := 0;
       ATask.View.BytesPerSecond := 0;
     end;
+    if ATask.View.Outgoing and Assigned(FAllowSend) and
+      not (ATask.View.Status in [ftsComplete, ftsError, ftsDeclined]) and
+      not FAllowSend(ATask.View.Id, ATask.View.PeerId) then
+    begin
+      ATask.View.Status := ftsError;
+      ATask.View.ErrorText := '设备归属已变化，文件发送已停止';
+      ATask.InitPending := False;
+      Continue;
+    end;
+    if ATask.View.Outgoing and Assigned(FReadyToSend) and
+      not (ATask.View.Status in [ftsComplete, ftsError, ftsDeclined]) and
+      not FReadyToSend(ATask.View.Id, ATask.View.PeerId) then
+    begin
+      ATask.View.Status := ftsOffline;
+      Continue;
+    end;
     if ATask.InitPending then
       InitializeTask(ATask);
     if ATask.InitPending or ATask.Initializing or (ATask.Service = nil) then
@@ -1452,7 +1479,10 @@ begin
     Exit;
   if FTasks.TryGetValue(ATransferId, ATask) then
   begin
-    if ATask.View.PeerId <> APeerId then
+    if (ATask.View.PeerId <> APeerId) or (ATask.View.Outgoing and Assigned(FAllowSend) and
+      not FAllowSend(ATransferId, APeerId)) then
+      Exit;
+    if ATask.View.Outgoing and Assigned(FReadyToSend) and not FReadyToSend(ATransferId, APeerId) then
       Exit;
     if ATask.IndexChecked then
       Exit(fsaAllowed);

@@ -655,6 +655,7 @@ begin
   FPool := TCommDataPool.Create;
   FDeliveredChannelsPool := TDeliveredChannelsPool.Create;
   FStableNode := TStableTransport.Create(FPool, AClock, FDeliveredChannelsPool, APeers);
+  FDiscovery.HolePunch.OnSocket := FStableNode.SocketForPath;
   FStableNode.OnHandshakeReject := LogHandshakeReject;
   FNetwork := FStableNode;
   FStableNode.OnConnectionEnded := ConnectionEnded;
@@ -1179,7 +1180,7 @@ begin
     TMonitor.Exit(FStack.FFallback);
   end;
   FStack.TrackHandshake(Path, APending.Verified, APending);
-  FStack.FStableNode.AddCandidateEndpoint(APending.Verified);
+  FStack.FStableNode.AddObservedCandidate(APending.Verified, APending.Server);
 end;
 
 {作用：为已就绪的转发 Connection 登记后续直连重试。
@@ -1316,7 +1317,7 @@ begin
   FStack.TrackHandshake(Path, ARequest.Candidate, APending);
   FStack.Log('relay.selected server=' + ARequest.Server.IP + ':' + IntToStr(ARequest.Server.Port),
     ARequest.Candidate);
-  FStack.FStableNode.AddCandidateEndpoint(ARequest.Candidate);
+  FStack.FStableNode.AddObservedCandidate(ARequest.Candidate, ARequest.Server);
 end;
 
 {作用：向独立寻址模块提供路径快照。使用位置：Worker 周期调度与验证。

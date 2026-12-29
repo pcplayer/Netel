@@ -3,11 +3,16 @@
 interface
 
 uses
-  System.Classes, Vcl.Forms, P2P.Comm.Intf, P2P.CommWorker, P2P.IdentityFrame;
+  System.Classes, Vcl.Forms, Vcl.ComCtrls, P2P.Comm.Intf, P2P.CommWorker, P2P.IdentityFrame,
+  Netel.AccountFrame;
 
 type
   TNetelIdentityPage = class(TFrame, ICommReceiver)
     IdentityFrame: TIdentityFrame;
+    IdentityTabs: TPageControl;
+    PeerTab, AccountTab: TTabSheet;
+    AccountFrame: TNetelAccountFrame;
+    procedure IdentityTabsChange(ASender: TObject);
   private
     FWorker: TCommWorker;
     procedure Receive(const AData: ICommData);
@@ -31,7 +36,22 @@ begin
   FWorker := AWorker;
   IdentityFrame.OutputPin := Self;
   Show;
-  IdentityFrame.RefreshIdentity(AImportPeerId);
+  if AImportPeerId <> '' then
+    IdentityTabs.ActivePage := PeerTab;
+  if IdentityTabs.ActivePage = AccountTab then
+    AccountFrame.ShowFor(FWorker)
+  else
+    IdentityFrame.RefreshIdentity(AImportPeerId);
+end;
+
+{作用：切换身份页子页。使用位置：用户选择身份或账号选项卡。
+ 实现方法：通过既有 Worker 接入当前页的数据。写入时间：2026-12-26 23:31。}
+procedure TNetelIdentityPage.IdentityTabsChange(ASender: TObject);
+begin
+  if IdentityTabs.ActivePage = AccountTab then
+    AccountFrame.ShowFor(FWorker)
+  else if Assigned(FWorker) then
+    IdentityFrame.RefreshIdentity;
 end;
 
 {作用：释放身份窗口。使用位置：主窗口关闭时。

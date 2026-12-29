@@ -8,6 +8,10 @@ uses
 type
   TPeerEndpoint = P2P.Peer.Intf.TPeerEndpoint;
 
+const
+  PRIMARY_SOCKET_ID = 1;
+
+type
   TCommSendState = (cssPending, cssDelivered, cssFailed);
 
   // 本地发送凭据。只有可靠引擎认领前允许取消，结果在通讯线程结算。
@@ -59,6 +63,10 @@ type
     function CopyPayload: TBytes;
     function Consume(ACount: Integer): Boolean;
     property Endpoint: TPeerEndpoint read GetEndpoint write SetEndpoint;
+    // 仅在本机 PIN 间传递，不参与报文序列化。0 表示尚未指定。
+    function GetLocalSocketId: Cardinal;
+    procedure SetLocalSocketId(AValue: Cardinal);
+    property LocalSocketId: Cardinal read GetLocalSocketId write SetLocalSocketId;
   end;
 
   ICommSender = interface

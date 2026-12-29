@@ -10,7 +10,7 @@ uses
   P2P.StableConnection.Intf, P2P.PeerDiscovery.Service, P2P.SharedFiles.Intf,
   P2P.SharedFiles.Service, P2P.Blog.Intf, P2P.Blog.Store, P2P.Blog.Service,
   P2P.Blog.Client, P2P.Identity, P2P.SecureChannel, P2P.SuperNode.Verification,
-  P2P.Peer.Intf, P2P.PeerList, Netel.Update, Netel.UpdateClient;
+  P2P.Peer.Intf, P2P.PeerList, Netel.Update, Netel.UpdateClient, Netel.Accounts;
 
 type
   TPeerRowsReady = reference to procedure(const ARows: TArray<TStoredPeer>; const AError: string);
@@ -35,7 +35,9 @@ type
     Stages: TPeerConnectionStages;
     HolePunched: Boolean;
     Security: TPeerSecurityMode;
+    HandshakeFailure: TSecureHandshakeFailure;
     PeerAuthenticated, ForcePlain, IsFriend: Boolean;
+    AccountWarning: Boolean;
   end;
 
   TWorkingParameters = record
@@ -118,6 +120,15 @@ type
     FStartupPeerIndex: Integer;
     FStartupWanAt: UInt64;
     FDiscoveryBase, FDiscoveryActual, FDiscoveryProbeEndpoint: TPeerEndpoint;
+    FPortTarget: TPeerEndpoint;
+    FPortProbe: TLocalPortProbe;
+    FPortProbePin: ICommReceiver;
+    FPortTrial: Cardinal;
+    FPortNumber: Word;
+    FPortSlots: array[0..1] of Cardinal;
+    FPortDeadline, FPortNextPing, FPortCleanupAt: UInt64;
+    FPortAttempts: Integer;
+    FPortTried, FTrialHandshakeStarted: Boolean;
     FDiscoveryPeer, FDiscoveryProbePeer, FDiscoveryTrustedPeer: string;
     FDiscoveryGeneration, FDiscoveryProbeGeneration, FQueryDiscoveryGeneration: UInt64;
     FDiscoveryUntil, FDiscoveryNextProbeAt: UInt64;
@@ -156,6 +167,8 @@ type
     FPeers: TPeerList;
     FSettingsAttached: Boolean;
     FIdentity: TPeerIdentity;
+    FAccounts: TNetelAccounts;
+    FLocalAccountError: string;
     FNetwork: IConnections;
     FSessions: ISessionManager;
     FSessionNode: TSessionManager;
@@ -199,6 +212,11 @@ type
     procedure InstallPeerListService(const APeers: TArray<TStoredPeer>;
       AEnableClient, AEnableProfile: Boolean);
     function CreateProfileService(const APeerId: string; ARpcProof: UInt64): IInterface;
+    function SendAccountFrame(const APeer, AKey, AText: string): Boolean;
+    procedure ReceiveIntroduction(const AData: ICommData);
+    procedure PresentIntroduction(const APeer: string);
+    procedure RegisterIntroduction(const AManager, AKey, AText: string);
+    function AccountRpc(const APeer: string; AProof: UInt64; const AText: string): Boolean;
     procedure QueueFriendProfile(const APeerId: string);
     procedure QueueProfileCall(const APeerId: string; ANotify, ARefresh: Boolean);
     procedure QueueProfileNotice(const APeerId: string);
@@ -210,6 +228,10 @@ type
     function OnlineDirectoryPeer(const AEndpoint: TPeerEndpoint): string;
     function DirectoryConnection(const AEndpoint: TPeerEndpoint): IStableConnection;
     procedure PumpDiscoveryEndpoint;
+    procedure StartPortProbe(ANow: UInt64);
+    procedure PumpPortProbe(ANow: UInt64);
+    procedure FinishPortProbe(ASelected: Cardinal);
+    procedure ReleaseIdlePorts(ANow: UInt64);
     procedure BeginDiscoveryBatch(ANow: UInt64);
     procedure BeginDiscoveryProbe(const AConnection: IStableConnection);
     function ExchangeDiscoveryProbe(const ARequest: string): string;
@@ -261,7 +283,8 @@ type
   public
     constructor Create(const AConfigPath: string; const AFileReceiver: IFileSessionReceiver = nil;
       AEnableFiles: Boolean = False; AOwnerWake: TEvent = nil; AEnablePeerListClient: Boolean = False;
-      AEnableBlog: Boolean = False; AEnableProfile: Boolean = False; const AAppVersion: string = '');
+      AEnableBlog: Boolean = False; AEnableProfile: Boolean = False; const AAppVersion: string = '';
+      AEnableAccounts: Boolean = False);
     procedure BeginPeerListQuery(const APeerId: string; const AEndpoint: TPeerEndpoint;
       const ADone: TPeerRowsReady);
     procedure BeginSuperNodeIdentification(const AEndpoint: TPeerEndpoint;
@@ -288,6 +311,23 @@ type
     function LoadNetelUiState(const AConfig: string): string;
     procedure SaveNetelUiState(const AText: string);
     function LocalIdentity(out AIdentity: TPeerPublicIdentity): Boolean;
+    property Accounts: TNetelAccounts read FAccounts;
+    property LocalAccountError: string read FLocalAccountError;
+    function ConversationViews: TArray<TChatInfo>;
+    function ConversationVersion: UInt64;
+    function ConversationHistory(const AChat: string; ABefore: Int64; ALimit: Integer): TArray<TChatMessage>;
+    function SendConversationText(const AChat, ADraftPeer, AText: string): Integer;
+    function CreateConversationGroup(const ATitle: string): string;
+    procedure InviteConversationMember(const AChat, APeer: string);
+    procedure RemoveConversationMember(const AChat, AMember: string);
+    procedure RenameConversationGroup(const AChat, AName: string);
+    procedure LeaveConversationGroup(const AChat: string);
+    function ApproveAccountDevice(const ARequest: string): string;
+    procedure ImportAccountContact(const AData, AAnchor: string);
+    procedure RevokeAccountDevice(const APeer: string);
+    procedure InviteDevice(const APeer: string);
+    function DeviceOnline(const APeer: string): Boolean;
+    function SendDeviceFile(const APeer, AToken, APath: string): string;
     procedure GenerateIdentity(AReplace: Boolean);
     function ImportPeerIdentity(const AIdentity: TPeerPublicIdentity;
       const AConfirmedKey: string; out APrevious: TPeerPublicIdentity): Boolean;
@@ -344,6 +384,8 @@ const
   RELAY_OBSERVATION_INTERVAL_MS = 5000;
   RELAY_OBSERVATION_RPC_MS = 1500;
   DISCOVERY_PORT_COUNT = 64;
+  LOCAL_PROBE_INTERVAL_MS = 600;
+  LOCAL_PROBE_ATTEMPTS = 3;
   DISCOVERY_BATCH_SIZE = 8;
   DISCOVERY_BATCH_TIMEOUT_MS = 4800;
   DISCOVERY_PROBE_SPACING_MS = 125;
@@ -482,7 +524,8 @@ end;
  写入时间：2026-11-18 01:46（补注）。}
 constructor TP2PApplication.Create(const AConfigPath: string;
   const AFileReceiver: IFileSessionReceiver; AEnableFiles: Boolean; AOwnerWake: TEvent;
-  AEnablePeerListClient, AEnableBlog, AEnableProfile: Boolean; const AAppVersion: string);
+  AEnablePeerListClient, AEnableBlog, AEnableProfile: Boolean; const AAppVersion: string;
+  AEnableAccounts: Boolean);
 var
   APeer: TStoredPeer;
   APeers: TArray<TStoredPeer>;
@@ -493,8 +536,9 @@ var
   ALogId: TGUID;
   ALocalProfile: TPeerProfile;
   AOldBitrate: Integer;
-  AExeHash: string;
+  AExeHash, ARecoveredPeer: string;
   AProfile: TPeerProfile;
+  AIdentity: TPeerPublicIdentity;
 begin
   inherited Create;
   FConfigPath := ExpandFileName(AConfigPath);
@@ -520,6 +564,19 @@ begin
   FStartupPeerListEnabled := Settings.PeerListEnabled;
   FStore := TFirebirdStore.Create(FStartupDatabasePath, Settings.ResolvedFirebirdLibrary);
   FStoreRef := FStore;
+  if AEnableAccounts then
+  begin
+    ARecoveredPeer := FStore.ReadState('netel-recovered-peer');
+    if ARecoveredPeer <> '' then
+    begin
+      if not ValidId(ARecoveredPeer) then
+        raise EInOutError.Create('恢复的主控 PeerID 无效');
+      FLocalId := StringToGUID(ARecoveredPeer);
+      if IsEqualGUID(FLocalId, TGUID.Empty) then
+        raise EInOutError.Create('恢复的主控 PeerID 无效');
+      AId := GUIDToString(FLocalId);
+    end;
+  end;
   if not Settings.DesktopH264BitrateConfigured then
   begin
     AOldBitrate := StrToIntDef(FStore.ReadState('desktop-bitrate'), 0);
@@ -528,7 +585,7 @@ begin
       Settings.DesktopH264BitrateKbps := AOldBitrate div 1000;
   end;
   Settings.CompleteFile(FConfigPath);
-  if Settings.PeerId = '' then
+  if (Settings.PeerId = '') or (AEnableAccounts and (Settings.PeerId <> AId)) then
     Settings.SaveCurrentValues(['PeerId=' + AId]);
   FPeers := TPeerList.Create;
   FLocalPeer := FPeers.Ensure(AId, Default(TPeerEndpoint), False);
@@ -551,6 +608,14 @@ begin
   FLocalPeer.UpdateProfile(AProfile, [pfName, pfSlogan, pfAvatar]);
   Settings.AttachProfilePeer(FLocalPeer);
   FSettingsAttached := True;
+  if AEnableAccounts then
+  begin
+    if not LocalIdentity(AIdentity) then
+    begin
+      GenerateIdentity(False);
+      LocalIdentity(AIdentity);
+    end;
+  end;
   if AEnableBlog then
   begin
     FBlog := FStore.CreateBlogStore(AId);
@@ -620,9 +685,14 @@ begin
   FSessionNode := TSessionManager.Create(AId, FNetwork);
   FSessions := FSessionNode;
   FSessionNode.ConfigureSecurity(ReadSecurityKey, SigningIdentity, SecurityEpoch);
-{$IF NOT (DEFINED(NETEL_RATE_TEST) OR DEFINED(RELEASE))}
+{$IFNDEF NETEL_RATE_TEST}
   if Assigned(FConnectionLog) then
+  begin
+    FSessionNode.OnSecurityFailureTrace := LogConnection;
+{$IFNDEF RELEASE}
     FSessionNode.OnSecurityTrace := LogConnection;
+{$ENDIF}
+  end;
 {$IFEND}
   FChatNode := TChatService.Create(AId, FStoreRef, FSessions, FPeers);
   FChatNode.OnReadGroupLink := FSessionNode.ReadGroupLink;
@@ -630,6 +700,24 @@ begin
   FSessionNode.OnPeerReady := QueueFriendProfile;
   FSessionNode.ChatEpoch := FChatNode.LocalEpoch;
   FSessionNode.ChatRpc := FChatNode.ChatRpc;
+  if AEnableAccounts then
+  begin
+    try
+      FAccounts := FStore.OpenAccounts(AIdentity, FIdentity);
+    except
+      on AError: ELocalAccountProofError do
+        FLocalAccountError := AError.Message + '。账号功能已暂停，设备通信仍可使用。';
+    end;
+    if Assigned(FAccounts) then
+    begin
+      FAccounts.OnRemovePeer := RemoveFriend;
+      FChatNode.AllowDirect := FAccounts.DirectAllowed;
+      FSessionNode.OnIntroduction := ReceiveIntroduction;
+      FSessionNode.ApplicationRequest := AccountRpc;
+    end
+    else
+      LogConnection('account.local_proof_invalid peer=' + AId);
+  end;
   {作用：签名。使用位置：群聊保存。实现方法：复用本机身份并去掉编码换行。写入时间：2026-12-23 22:44。}
   FChatNode.SignChat :=
     function(AData: TBytes): string
@@ -700,6 +788,25 @@ begin
     FFileNode := TFileTransfers.Create(ChangeFileExt(FStartupDatabasePath, '.transfers'),
       AOwnerWake, FStore.CreateFileRemovalIndex);
     FFiles := FFileNode;
+    if AEnableAccounts then
+      FFileNode.AllowSend :=
+        {作用：复查文件任务范围。使用位置：调度和恢复。
+         实现方法：普通文件不受账号切换影响。写入时间：2026-12-28 02:57。}
+        function(AId, APeer: string): Boolean
+        begin
+          if Assigned(FAccounts) then
+            Result := FAccounts.FileAllowed(AId, APeer)
+          else
+            Result := not FStore.IsAccountTransfer(AId);
+        end;
+    if Assigned(FAccounts) then
+      FFileNode.ReadyToSend :=
+        {作用：等待对端重连并认证。使用位置：同账号文件任务。
+         实现方法：只对已登记任务核对当前认证连接。写入时间：2026-12-28 03:13。}
+        function(AId, APeer: string): Boolean
+        begin
+          Result := not FAccounts.IsDeviceTransfer(AId) or DeviceOnline(APeer);
+        end;
     FFileInviteLog := TStableLogWriter.Create(ChangeFileExt(FConfigPath, '.FileInvites.log'), True);
     FFileInviteLog.Start;
     FFileNode.OnInviteTrace := LogFileInvite;
@@ -928,6 +1035,8 @@ end;
 procedure TP2PApplication.QueueFriendProfile(const APeerId: string);
 begin
   FChatNode.SyncReady;
+  if Assigned(FAccounts) then
+    FAccounts.ConnectionReady;
   QueueProfileCall(APeerId, False, False);
 end;
 
@@ -1602,6 +1711,337 @@ begin
   Result := FStore.ReadPeerPublicKey(StringToGUID(APeerId));
 end;
 
+{作用：提交账号聊天通知。使用位置：账号服务投递与回执。
+ 实现方法：连接公钥必须等于已验签设备公钥，沿用可靠 Session 0。写入时间：2026-12-27 00:53。}
+function TP2PApplication.SendAccountFrame(const APeer, AKey, AText: string): Boolean;
+var
+  AConnected: string;
+  AProof: UInt64;
+begin
+  AProof := FSessionNode.DesktopProof(APeer, AConnected);
+  Result := (AProof <> 0) and (AConnected = AKey);
+  if not Result or (AText = '') then
+    Exit;
+  try
+    if TEncoding.UTF8.GetByteCount(AText) > 16 * 1024 then
+      Result := FAccounts.SendParts(APeer, AKey, AText, SendAccountFrame)
+    else
+      FSessionNode.SendRpc(APeer, srkRequest, AText, AProof);
+  except
+    on EInvalidOpException do
+      Result := False;
+    on EArgumentException do
+      Result := False;
+  end;
+end;
+
+function ObservedScope(const AEndpoint: TPeerEndpoint; out AScope: TPeerEndpointScope): Boolean; forward;
+
+{作用：向已连通的好友出示介绍。使用位置：通讯线程投递前。
+ 实现方法：使用当前双向连接代次，单份失效介绍不影响其他设备投递。写入时间：2026-12-28 22:56。}
+procedure TP2PApplication.PresentIntroduction(const APeer: string);
+var
+  ALocal, ARemote: UInt64;
+  AText: string;
+begin
+  if not SecurityEpoch(APeer, ALocal, ARemote) then
+    Exit;
+  try
+    AText := FAccounts.Presentation(APeer, ALocal, ARemote);
+    if AText <> '' then
+      FSessionNode.SendIntroduction(APeer, AText);
+  except
+    on AError: Exception do
+      LogConnection('peer.introduction_unavailable peer=' + APeer + ' error=' + AError.ClassName);
+  end;
+end;
+
+{作用：处理定向介绍。使用位置：通讯线程已认证主控通知。
+ 实现方法：登记首次设备公钥并加入现有查址流程，不设置好友和额外权限。写入时间：2026-12-28 22:50。}
+procedure TP2PApplication.RegisterIntroduction(const AManager, AKey, AText: string);
+var
+  AIntro: TPeerIntroduction;
+  AStored: TArray<TStoredPeer>;
+  AEndpoint: TPeerEndpoint;
+  AScope: TPeerEndpointScope;
+  AId: TGUID;
+  AConnection: IStableConnection;
+begin
+  AIntro := FAccounts.ReceiveIntroduction(AManager, AKey, AText);
+  if AIntro.Key = '' then
+    Exit;
+  AId := StringToGUID(AIntro.Peer);
+  AStored := FStore.ReadPeers(False, AIntro.Peer);
+  if Length(AStored) <> 1 then
+    Exit;
+  if AStored[0].PublicKey = '' then
+  begin
+    FStore.SavePeerPublicKey(AId, AStored[0].Name, AIntro.Key, '');
+    // 局域网探测可能早于介绍，旧握手没有对端公钥。只重建本设备的认证上下文。
+    FSessionNode.ResetSecurity(AIntro.Peer);
+    FAccounts.ConnectionReady;
+  end;
+  FAccounts.AckIntroduction(AManager, AKey, AIntro, SendAccountFrame);
+  if Assigned(SecurityConnection(AIntro.Peer)) or (AIntro.Port <= 0) or (AIntro.Port > 65535) then
+    Exit;
+  AEndpoint.IP := AIntro.IP;
+  AEndpoint.Port := AIntro.Port;
+  if not ValidPeerListEndpoint(AEndpoint) then
+    Exit;
+  if not ObservedScope(AEndpoint, AScope) then
+  begin
+    AConnection := SecurityConnection(AManager);
+    if (AEndpoint.IP <> '127.0.0.1') or not Assigned(AConnection) or
+      (AConnection.Endpoint.IP <> '127.0.0.1') then
+      Exit;
+    AScope := pesLan;
+  end;
+  if ((AScope = pesLan) and (AStored[0].Lan.Port = 0)) or
+    ((AScope = pesWan) and (AStored[0].Wan.Port = 0)) then
+    SavePeerEndpoint(AId, '', AEndpoint, AScope, False);
+end;
+
+{作用：接收首次介绍及确认。使用位置：Session 0 独立受限入口。
+ 实现方法：双向签名通过才登记新公钥和重建加密上下文，异常不影响 Stable。写入时间：2026-12-28 22:50。}
+procedure TP2PApplication.ReceiveIntroduction(const AData: ICommData);
+var
+  APeer, AKey, AReply, AName: string;
+  AStored: TArray<TStoredPeer>;
+  ALocal, ARemote: UInt64;
+  AChanged: Boolean;
+begin
+  APeer := AData.Context.PeerId;
+  if not Assigned(FAccounts) or not SecurityEpoch(APeer, ALocal, ARemote) then
+    Exit;
+  try
+    AChanged := FAccounts.VerifyIntroduction(APeer, TEncoding.UTF8.GetString(AData.CopyPayload),
+      ALocal, ARemote, AKey, AReply);
+    if AReply <> '' then
+    begin
+      if AChanged then
+      begin
+        AName := '';
+        AStored := FStore.ReadPeers(False, APeer);
+        if Length(AStored) = 1 then
+          AName := AStored[0].Name;
+        FStore.SavePeerPublicKey(StringToGUID(APeer), AName, AKey, '');
+      end;
+      FSessionNode.SendIntroduction(APeer, AReply);
+    end;
+    if AChanged then
+      FSessionNode.ResetSecurity(APeer);
+  except
+    on AError: Exception do
+      LogConnection('peer.introduction_rejected peer=' + APeer + ' error=' + AError.ClassName);
+  end;
+end;
+
+{作用：分派账号通知。使用位置：Session 0 已认证消息。
+ 实现方法：绑定接收时的认证代次，再把数据交账号服务。写入时间：2026-12-27 00:53。}
+function TP2PApplication.AccountRpc(const APeer: string; AProof: UInt64; const AText: string): Boolean;
+var
+  AKey, APayload: string;
+begin
+  Result := AText.StartsWith('{"jsonrpc":"2.0","method":"AccountPart",') or
+    AText.StartsWith('{"jsonrpc":"2.0","method":"AccountFriend') or
+    AText.StartsWith('{"jsonrpc":"2.0","method":"AccountPair') or
+    AText.StartsWith('{"jsonrpc":"2.0","method":"AccountDeviceRevoke') or
+    AText.StartsWith('{"jsonrpc":"2.0","method":"AccountMessage",') or
+    AText.StartsWith('{"jsonrpc":"2.0","method":"AccountReceipt",') or
+    AText.StartsWith('{"jsonrpc":"2.0","method":"AccountRead') or
+    AText.StartsWith('{"jsonrpc":"2.0","method":"AccountIntroduce",') or
+    AText.StartsWith('{"jsonrpc":"2.0","method":"AccountRoster",') or
+    AText.StartsWith('{"jsonrpc":"2.0","method":"AccountGroup');
+  if not Result or (AProof = 0) or (FSessionNode.DesktopProof(APeer, AKey) <> AProof) then
+    Exit;
+  try
+    APayload := AText;
+    if AText.StartsWith('{"jsonrpc":"2.0","method":"AccountPart",') or
+      AText.StartsWith('{"jsonrpc":"2.0","method":"AccountPair') or
+      AText.StartsWith('{"jsonrpc":"2.0","method":"AccountDeviceRevoke') then
+      APayload := FAccounts.HandleControl(APeer, AKey, AText, SendAccountFrame);
+    if APayload = '' then
+      Exit;
+    if APayload.StartsWith('{"jsonrpc":"2.0","method":"AccountFriend') then
+      FAccounts.HandleFriend(APeer, AKey, APayload, SendAccountFrame)
+    else if APayload.StartsWith('{"jsonrpc":"2.0","method":"AccountIntroduce",') then
+      RegisterIntroduction(APeer, AKey, APayload)
+    else
+      FAccounts.HandleText(APeer, AKey, APayload, SendAccountFrame);
+  except
+    on AError: Exception do
+    begin
+      if AError is EConvertError then
+        FAccounts.RejectProof(APeer);
+      LogConnection('account.message_rejected peer=' + APeer + ' error=' + AError.ClassName);
+    end;
+  end;
+end;
+
+{作用：发布原聊天界面的会话。使用位置：通讯 Worker。
+ 实现方法：将账号会话和有各自标识的既有会话一起交给界面。写入时间：2026-12-27 01:29。}
+function TP2PApplication.ConversationViews: TArray<TChatInfo>;
+begin
+  Result := FChat.Chats;
+  if Assigned(FAccounts) then
+    Result := FAccounts.ChatViews + Result;
+end;
+
+{作用：读取会话快照代次。使用位置：原消息列表和历史刷新。
+ 实现方法：同时考虑账号消息和旧聊天服务的变动。写入时间：2026-12-27 01:29。}
+function TP2PApplication.ConversationVersion: UInt64;
+begin
+  Result := FChat.Version;
+  if Assigned(FAccounts) then
+    Inc(Result, FAccounts.ChatVersion);
+end;
+
+{作用：读取一个聊天历史页。使用位置：原聊天界面。
+ 实现方法：按会话标识归属调用账号或现有 Peer 存储。写入时间：2026-12-27 01:29。}
+function TP2PApplication.ConversationHistory(const AChat: string; ABefore: Int64;
+  ALimit: Integer): TArray<TChatMessage>;
+begin
+  if Assigned(FAccounts) and TNetelAccounts.IsAccountMessage(AChat) then
+    Exit(FAccounts.ChatHistory(AChat, ABefore, ALimit));
+  Result := FChat.History(AChat, ABefore, ALimit);
+end;
+
+{作用：提交原聊天输入框的文字。使用位置：原消息界面发送操作。
+ 实现方法：账号消息先落库，再由账号业务向全体有效设备投递。写入时间：2026-12-27 01:29。}
+function TP2PApplication.SendConversationText(const AChat, ADraftPeer, AText: string): Integer;
+begin
+  if Assigned(FAccounts) and FAccounts.Joining and TNetelAccounts.IsAccountChat(AChat) then
+    raise EInvalidOpException.Create('正在同步设备归属，请稍后再发');
+  if Assigned(FAccounts) and TNetelAccounts.IsAccountGroup(AChat) then
+  begin
+    FAccounts.SendGroupText(AChat, AText);
+    Exit(1);
+  end;
+  if Assigned(FAccounts) and TNetelAccounts.IsAccountChat(AChat) then
+  begin
+    FAccounts.SendText(FAccounts.ChatTarget(AChat), AText);
+    Exit(1);
+  end;
+  if ADraftPeer = '' then
+    Result := FChat.SendText(AChat, AText)
+  else
+    Result := FChat.SendDirectText(ADraftPeer, AText);
+end;
+
+{作用：新建当前版本的群。使用位置：原消息列表的新建群聊。
+ 实现方法：正式账号版写入账号群，兼容工程沿用 Peer 群。写入时间：2026-12-27 01:50。}
+function TP2PApplication.CreateConversationGroup(const ATitle: string): string;
+begin
+  if FLocalAccountError <> '' then
+    raise EInvalidOpException.Create(FLocalAccountError);
+  if Assigned(FAccounts) then
+    Exit(FAccounts.CreateGroup(ATitle));
+  Result := FChat.CreateGroup(ATitle);
+end;
+
+{作用：向群加入所选联系人。使用位置：通讯 Worker 邀请命令。
+ 实现方法：账号群映射到已验证账号席位。写入时间：2026-12-27 01:50。}
+procedure TP2PApplication.InviteConversationMember(const AChat, APeer: string);
+begin
+  if Assigned(FAccounts) and TNetelAccounts.IsAccountGroup(AChat) then
+    FAccounts.AddGroupPeer(AChat, APeer)
+  else
+    FChat.Invite(AChat, APeer);
+end;
+
+{作用：移除群成员。使用位置：群主管理成员。
+ 实现方法：账号群删除账号席位，原会话仍用 Peer 标识。写入时间：2026-12-27 01:50。}
+procedure TP2PApplication.RemoveConversationMember(const AChat, AMember: string);
+begin
+  if Assigned(FAccounts) and TNetelAccounts.IsAccountGroup(AChat) then
+    FAccounts.RemoveGroupAccount(AChat, AMember)
+  else
+    FChat.RemoveMember(AChat, AMember);
+end;
+
+{作用：改群名。使用位置：原聊天标题编辑。
+ 实现方法：分派到拥有该会话的聊天服务。写入时间：2026-12-27 01:50。}
+procedure TP2PApplication.RenameConversationGroup(const AChat, AName: string);
+begin
+  if Assigned(FAccounts) and TNetelAccounts.IsAccountGroup(AChat) then
+    FAccounts.RenameGroup(AChat, AName)
+  else
+    FChat.RenameGroup(AChat, AName);
+end;
+
+{作用：结束群聊。使用位置：原群主确认入口。
+ 实现方法：账号群保存结束状态，旧群沿用原服务。写入时间：2026-12-27 01:50。}
+procedure TP2PApplication.LeaveConversationGroup(const AChat: string);
+begin
+  if Assigned(FAccounts) and TNetelAccounts.IsAccountGroup(AChat) then
+    FAccounts.LeaveGroup(AChat, SendAccountFrame)
+  else
+    FChat.LeaveGroup(AChat);
+end;
+
+{作用：确认好友的账号名单。使用位置：账号页导入。
+ 实现方法：使用用户已确认的好友关系以及固定 Peer 公钥。写入时间：2026-12-27 00:53。}
+procedure TP2PApplication.ImportAccountContact(const AData, AAnchor: string);
+var
+  AId, AKey: string;
+begin
+  AId := GUIDToString(StringToGUID(Trim(AAnchor)));
+  AKey := VerifiedFriendKey(AId);
+  if not Assigned(FAccounts) or (AKey = '') then
+    raise EInvalidOpException.Create('请先确认这个 Peer 的好友关系和公钥');
+  try
+    FAccounts.ImportContact(AData, AId, AKey);
+  except
+    on AError: Exception do
+    begin
+      if (AError is EConvertError) or (AError is EInvalidOpException) then
+        FAccounts.RejectProof(AId);
+      raise;
+    end;
+  end;
+end;
+
+{作用：撤销设备并通知当前连接。使用位置：账号管理页。
+ 实现方法：先提交新名单，再通过原已认证连接交接撤销结果。写入时间：2026-12-27 01:00。}
+procedure TP2PApplication.RevokeAccountDevice(const APeer: string);
+begin
+  if not Assigned(FAccounts) then
+    raise EInvalidOpException.Create('账号管理尚未启动');
+  FAccounts.RevokeDevice(APeer);
+end;
+
+{作用：发起定向邀请。使用位置：主控账号页。
+ 实现方法：绑定当前已认证设备公钥。写入时间：2026-12-28 02:57。}
+procedure TP2PApplication.InviteDevice(const APeer: string);
+var
+  AKey: string;
+begin
+  if not Assigned(FAccounts) or (FSessionNode.DesktopProof(APeer, AKey) = 0) then
+    raise EInvalidOpException.Create('请确认对方在线且已相互认证设备公钥');
+  FAccounts.InviteOnline(APeer, AKey);
+end;
+
+{作用：核验在线设备。使用位置：同账号设备选择。
+ 实现方法：匹配连接、设备证书与当前名单。写入时间：2026-12-28 02:57。}
+function TP2PApplication.DeviceOnline(const APeer: string): Boolean;
+var
+  AKey: string;
+begin
+  Result := Assigned(FAccounts) and (FAccounts.DeviceToken(APeer) <> '') and
+    (FSessionNode.DesktopProof(APeer, AKey) <> 0) and (FAccounts.ActiveDeviceKey(APeer) = AKey);
+end;
+
+{作用：发送同账号文件。使用位置：设备操作。
+ 实现方法：先固定授权范围再创建任务。写入时间：2026-12-28 02:57。}
+function TP2PApplication.SendDeviceFile(const APeer, AToken, APath: string): string;
+begin
+  if not Assigned(FFileNode) or not DeviceOnline(APeer) then
+    raise EInvalidOpException.Create('目标设备离线或未通过认证');
+  Result := NewId;
+  FAccounts.BindFile(Result, APeer, AToken);
+  FFileNode.SendWithId(APeer, APath, Result);
+end;
+
 {作用：查询本机好友登记。使用位置：通讯线程的远程桌面授权。
  实现方法：复用好友资料业务的同一份关系记录。写入时间：2026-12-10 11:30。}
 function TP2PApplication.IsVerifiedFriend(const APeerId: string): Boolean;
@@ -1709,6 +2149,8 @@ var
   AIdentityKey: TPeerIdentity;
   AContact: TContact;
 begin
+  if Assigned(FAccounts) or (FLocalAccountError <> '') then
+    raise EInvalidOpException.Create('已绑定账号的设备需通过账号换证更换密钥');
   if (FStore.ReadState(IdentityStateKey) <> '') and not AReplace then
     raise EInvalidOpException.Create('已存在身份密钥，请明确确认换钥');
   AIdentityKey := TPeerIdentity.Create;
@@ -1726,6 +2168,21 @@ begin
     for AContact in FChatNode.Contacts do
       if AContact.Online then
         RestartPeerSecurity(AContact.Id);
+end;
+
+{作用：批准设备加入本账号。使用位置：VCL 设备管理页确认后。
+ 实现方法：核对申请与当前已认证 Peer 公钥，再由账号服务签发。写入时间：2026-12-26 23:31。}
+function TP2PApplication.ApproveAccountDevice(const ARequest: string): string;
+var
+  APeer: TPeerPublicIdentity;
+  AKey: string;
+begin
+  if not Assigned(FAccounts) then
+    raise EInvalidOpException.Create('账号管理尚未启动');
+  APeer := FAccounts.InspectRequest(ARequest);
+  if FSessionNode.DesktopProof(GUIDToString(APeer.Id), AKey) = 0 then
+    raise EInvalidOpException.Create('设备需要在线并通过加密认证');
+  Result := FAccounts.Approve(ARequest, AKey);
 end;
 
 {作用：导入对端公钥。使用位置：通讯线程处理公钥文件。
@@ -1748,6 +2205,9 @@ begin
     Exit(False);
   end;
   FStore.SavePeerPublicKey(AIdentity.Id, AIdentity.Name, AIncoming, AStored);
+  if Assigned(FConnectionLog) then
+    LogConnection(Format('security.key_import peer=%s peer_fp=%s changed=%d',
+      [GUIDToString(AIdentity.Id), AIdentity.Fingerprint, Ord(AIncoming <> AStored)]));
   if AIncoming <> AStored then
     RestartPeerSecurity(GUIDToString(AIdentity.Id));
   RefreshPeerList;
@@ -1868,6 +2328,7 @@ begin
   ANow := GetTickCount64;
   Result.IsFriend := FChatNode.IsProfilePeer(AContact.Id);
   Result.ForcePlain := FSessionNode.PlainOverride(AContact.Id);
+  Result.AccountWarning := Assigned(FAccounts) and FAccounts.AccountWarning(AContact.Id);
   AHasConnection := False;
   if AContact.Online then
   begin
@@ -1887,7 +2348,8 @@ begin
   begin
     FStartupDetection.Remove(AContact.Id);
     FPeerProbeUntil.Remove(AContact.Id);
-    Result.Security := FSessionNode.SecurityStatus(AContact.Id, Result.PeerAuthenticated);
+    Result.Security := FSessionNode.SecurityStatus(AContact.Id, Result.PeerAuthenticated,
+      Result.HandshakeFailure);
     if Result.Kind <> plRelayed then
       Exit;
   end
@@ -1980,8 +2442,6 @@ begin
   else
     Result := FPeerListRpc.ExchangeWith(FQueryPeer, ARequest);
 end;
-
-function ObservedScope(const AEndpoint: TPeerEndpoint; out AScope: TPeerEndpointScope): Boolean; forward;
 
 {作用：向在线 LAN Peer 读取目标 WAN 实测地址。使用位置：候选查询线程。
  实现方法：复用 Session 0 RPC 并验证返回的 GUID、年龄和公网地址。
@@ -2390,6 +2850,8 @@ begin
   FDiscoveryCandidates := nil;
   FDiscoveryChecked := nil;
   ALastPort := Min(High(Word), Integer(FDiscoveryBase.Port) + DISCOVERY_PORT_COUNT - 1);
+  if FDiscoveryNextPort = FDiscoveryBase.Port then
+    FPortTried := False;
   if FDiscoveryNextPort > ALastPort then
   begin
     FDiscoveryNextPort := FDiscoveryBase.Port;
@@ -2485,6 +2947,141 @@ begin
   FDiscoveryThread.Start;
 end;
 
+{作用：回收已退出选路的附加端口。使用位置：发现定时器。
+  实现方法：先阻止新连接使用，再待已有发送完成后关闭。写入时间：2026-12-29 11:08。}
+procedure TP2PApplication.ReleaseIdlePorts(ANow: UInt64);
+var
+  I: Integer;
+  AId: Cardinal;
+begin
+  if ANow < FPortCleanupAt then
+    Exit;
+  FPortCleanupAt := ANow + 1000;
+  for I := Low(FPortSlots) to High(FPortSlots) do
+  begin
+    AId := FPortSlots[I];
+    if (AId = 0) or (AId = FPortTrial) then
+      Continue;
+    if not FStack.HolePunch.UsesSocket(AId) and FStableNode.DetachIdleSocket(AId) and
+      FStack.UdpNode.TryReleaseSocket(AId) then
+    begin
+      FPortSlots[I] := 0;
+      LogConnection(Format('wan.local_port_released socket_id=%d', [AId]));
+    end;
+  end;
+end;
+
+{作用：结算候选端口。使用位置：发现成功、探测到期或被原路径抢先恢复时。
+  实现方法：只提交实际通过目录检查的本地实例。写入时间：2026-12-29 11:08。}
+procedure TP2PApplication.FinishPortProbe(ASelected: Cardinal);
+begin
+  if FPortTrial = 0 then
+    Exit;
+  FStableNode.FinishSocketTrial(FPortTrial, ASelected = FPortTrial);
+  LogConnection(Format('wan.local_port_finish socket_id=%d local_port=%d selected=%d',
+    [FPortTrial, FPortNumber, Ord(ASelected = FPortTrial)]));
+  FPortProbe := nil;
+  FPortProbePin := nil;
+  FPortTrial := 0;
+  FPortCleanupAt := 0;
+end;
+
+{作用：在另一个本地端口探测同一目标。使用位置：配置端点握手超时。
+  实现方法：每轮只启动一个独立探测，保留原端口和远端候选查找。写入时间：2026-12-29 11:08。}
+procedure TP2PApplication.StartPortProbe(ANow: UInt64);
+var
+  ACurrent: IStableConnection;
+  AReach: TStableReachability;
+  I: Integer;
+begin
+  if FPortTried or (FPortTrial <> 0) or (FDiscoveryFirstPort <> FDiscoveryBase.Port) or
+    (FDiscoveryProbedCount = 0) or (FDiscoveryChecked[0] <> 0) then
+    Exit;
+  FPortTried := True;
+  if FPortTarget.Port = 0 then
+    FPortTarget := FDiscoveryBase;
+  ACurrent := FStableNode.FindConnection(FPortTarget);
+  if Assigned(ACurrent) and (ACurrent.State = scReady) then
+    Exit;
+  if FStableNode.ReadReachability(FPortTarget, AReach) and not AReach.ViaRelay then
+    LogConnection('wan.local_port_old_udp_reachable');
+  for I := Low(FPortSlots) to High(FPortSlots) do
+    if FPortSlots[I] = 0 then
+    begin
+      FPortDeadline := ANow + LOCAL_PROBE_INTERVAL_MS * LOCAL_PROBE_ATTEMPTS;
+      FPortAttempts := 0;
+      FPortNextPing := ANow;
+      FPortProbe := TLocalPortProbe.Create(FPortTarget, FLocalId, FPortDeadline);
+      FPortProbePin := FPortProbe;
+      try
+        FPortTrial := FStack.UdpNode.OpenProbeSocket(FPortProbePin, FPortNumber);
+      except
+        on AError: Exception do
+          LogConnection('wan.local_port_bind_failed error=' + AError.Message);
+      end;
+      FPortSlots[I] := FPortTrial;
+      if FPortTrial = 0 then
+      begin
+        FPortProbe := nil;
+        FPortProbePin := nil;
+      end;
+      Exit;
+    end;
+  LogConnection('wan.local_port_deferred reason=all_sockets_in_use');
+end;
+
+{作用：处理备用端口的直接往返。使用位置：通信线程轮询，避开目录 RPC 进行期。
+  实现方法：匹配成功后将同一 Socket 接到正常握手，保留后续候选进度。写入时间：2026-12-29 11:08。}
+procedure TP2PApplication.PumpPortProbe(ANow: UInt64);
+var
+  ACurrent: IStableConnection;
+  ARecovered: Boolean;
+begin
+  if not Assigned(FPortProbe) then
+    Exit;
+  ACurrent := FStableNode.FindConnection(FPortTarget);
+  ARecovered := Assigned(ACurrent) and (ACurrent.State = scReady);
+  if ARecovered or FPortProbe.Answered then
+  begin
+    if ARecovered then
+      FinishPortProbe(0)
+    else
+    begin
+      LogConnection(Format('wan.local_port_pong endpoint=%s:%d socket_id=%d local_port=%d probe_id=%s',
+        [FPortTarget.IP, FPortTarget.Port, FPortTrial, FPortNumber, UIntToStr(FPortProbe.ProbeId)]));
+      if not FStableNode.StartSocketTrial(FPortTarget, FPortTrial) or
+        not FStack.UdpNode.PromoteSocket(FPortTrial) then
+        FinishPortProbe(0);
+      FPortProbe := nil;
+      FPortProbePin := nil;
+    end;
+    // 暂停远端轮询。若候选最终未就绪，从被打断的整批重新开始。
+    if FDiscoveryFirstPort > FDiscoveryBase.Port then
+      FDiscoveryNextPort := FDiscoveryFirstPort;
+    FTrialHandshakeStarted := False;
+    FDiscoveryCandidates := TArray<TPeerEndpoint>.Create(FPortTarget);
+    FDiscoveryFirstPort := FPortTarget.Port;
+    FDiscoveryChecked := TArray<UInt64>.Create(0);
+    FDiscoveryProbedCount := 1;
+    FDiscoveryUntil := ANow + DISCOVERY_BATCH_TIMEOUT_MS;
+    FStableNode.SetDiscoveryCandidates(FDiscoveryCandidates);
+    Exit;
+  end;
+  if ANow >= FPortDeadline then
+  begin
+    LogConnection(Format('wan.local_port_timeout socket_id=%d local_port=%d', [FPortTrial, FPortNumber]));
+    FinishPortProbe(0);
+    Exit;
+  end;
+  if (ANow < FPortNextPing) or (FPortAttempts >= LOCAL_PROBE_ATTEMPTS) then
+    Exit;
+  Inc(FPortAttempts);
+  FPortNextPing := ANow + LOCAL_PROBE_INTERVAL_MS;
+  FPortProbe.Ping(FPortTrial, FStack.DataPool, FStack.UdpNode.GetSendInPin);
+  LogConnection(Format('wan.local_port_ping endpoint=%s:%d socket_id=%d local_port=%d probe_id=%s try=%d',
+    [FPortTarget.IP, FPortTarget.Port, FPortTrial, FPortNumber, UIntToStr(FPortProbe.ProbeId), FPortAttempts]));
+end;
+
 {作用：推进发现端口查找和已选节点检查。使用位置：通讯所有者目录轮询。
  实现方法：分批候选、验签与能力确认后发布端点，掉线后从配置端口重新查找。
  写入时间：2026-12-07 03:48。}
@@ -2500,6 +3097,7 @@ begin
   if FDiscoveryUntil = 0 then
     Exit;
   ANow := GetTickCount64;
+  ReleaseIdlePorts(ANow);
   if FDiscoveryActual.Port <> 0 then
   begin
     AConnection := DirectoryConnection(FDiscoveryActual);
@@ -2508,6 +3106,7 @@ begin
       Exit;
     LogConnection(Format('wan.directory_lost endpoint=%s:%d',
       [FDiscoveryActual.IP, FDiscoveryActual.Port]));
+    FPortTarget := FDiscoveryActual;
     FDiscoveryActual := Default(TPeerEndpoint);
     FDiscoveryPeer := '';
     FDiscoveryGeneration := 0;
@@ -2534,6 +3133,7 @@ begin
       (AConnection.InboundId = FDiscoveryProbeGeneration) and
       SameText(AConnection.PeerId, FDiscoveryProbePeer) then
     begin
+      FinishPortProbe(AConnection.LocalSocketId);
       FDiscoveryActual := FDiscoveryProbeEndpoint;
       FDiscoveryPeer := FDiscoveryProbePeer;
       FDiscoveryGeneration := FDiscoveryProbeGeneration;
@@ -2548,6 +3148,17 @@ begin
     end;
     LogConnection(Format('wan.directory_rejected endpoint=%s:%d peer=%s',
       [FDiscoveryProbeEndpoint.IP, FDiscoveryProbeEndpoint.Port, FDiscoveryProbePeer]));
+  end;
+  PumpPortProbe(ANow);
+  // 试用端口只发起一轮握手。连接本身负责重发，摘除候选防止超时后重复创建。
+  if (FPortTrial <> 0) and not Assigned(FPortProbe) and not FTrialHandshakeStarted then
+  begin
+    AConnection := FStableNode.FindConnection(FPortTarget);
+    if Assigned(AConnection) and (AConnection.LocalSocketId = FPortTrial) then
+    begin
+      FStableNode.SetDiscoveryCandidates(nil);
+      FTrialHandshakeStarted := True;
+    end;
   end;
   AEndpoint.IP := FDiscoveryBase.IP;
   for AIndex := 0 to FDiscoveryProbedCount - 1 do
@@ -2570,7 +3181,13 @@ begin
     Exit;
   end;
   if ANow >= FDiscoveryUntil then
+  begin
+    if (FPortTrial <> 0) and not Assigned(FPortProbe) then
+      FinishPortProbe(0)
+    else
+      StartPortProbe(ANow);
     BeginDiscoveryBatch(ANow);
+  end;
 end;
 
 {作用：启动时经目录发现仍离线的已知 Peer。使用位置：通讯所有者空闲查询轮次。
@@ -2913,6 +3530,16 @@ end;
  写入时间：2026-11-25 17:00。}
 procedure TP2PApplication.PumpPeerList;
 begin
+  if Assigned(FAccounts) then
+  begin
+    try
+      FAccounts.PumpControl(GetTickCount64, SendAccountFrame);
+    except
+      on AError: Exception do
+        LogConnection('account.control_failed error=' + AError.ClassName);
+    end;
+    FAccounts.PumpTexts(GetTickCount64, SendAccountFrame, PresentIntroduction);
+  end;
   PumpDiscoveryEndpoint;
   PumpSuperNodeIdentification;
   if Assigned(FSuperNodeVerification) then
@@ -3713,7 +4340,10 @@ begin
   if FSettingsAttached then
     Settings.AttachProfilePeer(nil);
   if Assigned(FChatNode) then
+  begin
+    FChatNode.AllowDirect := nil;
     FChatNode.OnPeerOffline := nil;
+  end;
   FProfilePresence.Free;
   FProfileCalls.Free;
   FProfileQueue.Free;
@@ -3749,6 +4379,8 @@ begin
   end;
   if FFileNode <> nil then
   begin
+    FFileNode.AllowSend := nil;
+    FFileNode.ReadyToSend := nil;
     FFileNode.OnInviteTrace := nil;
     FFileNode.Anomalies := nil;
     FFileNode.Attach(nil, nil, nil);
@@ -3767,6 +4399,8 @@ begin
     FStack.HolePunch.OnRelayOffer := nil;
     FSessionNode.SendOutPin := nil;
     FSessionNode.ReceiveOutPin := nil;
+    FSessionNode.OnIntroduction := nil;
+    FSessionNode.ApplicationRequest := nil;
     FSessionNode.ChatRpc := nil;
     FSessionNode.ChatEpoch := nil;
     FSessionNode.Application := nil;
@@ -3800,6 +4434,7 @@ begin
   FRateCompleted.Free;
   FRateLines.Free;
 {$ENDIF}
+  FAccounts.Free;
   FIdentity.Free;
   FLocalSettings.Free;
   FStoreRef := nil;

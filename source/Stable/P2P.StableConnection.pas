@@ -4,11 +4,39 @@ interface
 
 uses
   System.SysUtils, System.Classes, System.SyncObjs, System.Generics.Collections,
-  P2P.Comm.Intf, P2P.Peer.Intf,
+  P2P.Comm.Intf, P2P.Peer.Intf, P2P.Protocol,
   P2P.ConnectionReliable, P2P.ConnectionReliable.Intf, P2P.Stable.Intf,
   P2P.StableConnection.Intf, P2P.StableDeliveryChannels.Intf;
 
+const
+  STABLE_PROBE_KIND = ProbePacket;
+  STABLE_PROBE_VERSION = 1;
+  STABLE_CHALLENGE_MS = 3000;
+  STABLE_CHALLENGE_RETRY_MS = 450;
+
+{$MINENUMSIZE 1}
 type
+  TStableProbeCommand = (spPing = 1, spPong = 2, spChallenge = 3, spKeep = 4, spReset = 5);
+
+  TStableProbe = packed record
+    Header: TConnectionHeader;
+    Version: Byte;
+    Command: TStableProbeCommand;
+    Nonce, PeerId, BootId: TGUID;
+    OldId, NewId: UInt64;
+    class function Decode(const AData: ICommData; out AValue: TStableProbe): Boolean; static;
+    class function Create(ACommand: TStableProbeCommand; ATarget: UInt64): TStableProbe; static;
+    procedure Send(const APool: ICommDataPool; const AOutput: ICommSender;
+      const AEndpoint: TPeerEndpoint; ALocalSocketId: Cardinal = PRIMARY_SOCKET_ID);
+  end;
+
+  TStableChallenge = record
+    Probe: TStableProbe;
+    Revision, Deadline, LastSent: UInt64;
+    ViaRelay: Boolean;
+    Hello: TBytes;
+  end;
+
   TStableConnectionShared = record
     State: TStableConnectionState;
     InboundId: UInt64;
@@ -58,9 +86,11 @@ type
     FCloseRequested: Integer;
     FCloseInProgress: Boolean;
     FResetInProgress: Boolean;
+    FChallenge: TStableChallenge;
     FSharedLock: TCriticalSection;
     FShared: TStableConnectionShared;
     FEndpoint: TPeerEndpoint;
+    FLocalSocketId: Cardinal;
     // 借出发布前注入，Connection 工厂独占实例时清除，握手期间只读。
     FDeliveredChannelsPool: IDeliveredChannelsPool;
     FLocalId: string;
@@ -130,6 +160,7 @@ type
     property FOnStatus: TProc<TStableConnectionStatus> read ReadStatusHandler write WriteStatusHandler;
     property FResolvePeer: TFunc<string, TPeerEndpoint, IPeer> read ReadResolvePeer write WriteResolvePeer;
     function GetEndpoint: TPeerEndpoint;
+    function GetLocalSocketId: Cardinal;
     function UseVerifiedSource(AGeneration: UInt64; const ASource: TPeerEndpoint): Boolean;
     function IsVerifiedSource(const ASource: TPeerEndpoint): Boolean;
     function GetState: TStableConnectionState;
@@ -139,7 +170,12 @@ type
     function GetStableReady: Boolean;
     procedure SendHandshake(AKind: Byte; ATarget: UInt64; ARevision: UInt64 = 0);
     procedure SendHelloForEpoch(ARevision: UInt64);
-    procedure ReadHandshake(const AData: ICommData);
+    procedure ReadHandshake(const AData: ICommData; AConfirmedRevision: UInt64 = 0);
+    procedure ChallengeHello(const AData: ICommData; const AState: TStableConnectionShared;
+      const AHello: THandshakeHeader; const ABytes: TBytes);
+    procedure ReadProbe(const AData: ICommData);
+    procedure TraceRecovery(const AState: TStableConnectionShared;
+      const AAction: string; ARemoteId: UInt64);
     procedure TraceHandshakeRejection(const AData: ICommData;
       const AState: TStableConnectionShared; const AStage, AReason: string);
     function ResetEpoch(const AExpected: TStableConnectionShared;
@@ -183,7 +219,8 @@ type
     constructor Create;
     destructor Destroy; override;
     procedure Initialize(const AEndpoint: TPeerEndpoint;
-      const ADeliveredChannelsPool: IDeliveredChannelsPool = nil);
+      const ADeliveredChannelsPool: IDeliveredChannelsPool = nil;
+      ALocalSocketId: Cardinal = PRIMARY_SOCKET_ID);
     procedure Configure(const ALocalId, AName, ABootId: string;
       const APool: ICommDataPool; const AOutput: ICommSender; const ALocalPeer: IPeer = nil);
     procedure BindPeer(const APeer: IPeer);
@@ -227,11 +264,77 @@ implementation
 
 uses
   P2P.Peer,
-  Winapi.Windows, System.Diagnostics, System.Math, P2P.Protocol,
+  Winapi.Windows, System.Diagnostics, System.Math,
   P2P.StableFrames;
 
 const
   SLOW_CONNECTION_CALL_US = 1000;
+
+function StableSystemRandom(AAlgorithm: THandle; ABuffer: PByte; ASize, AFlags: Cardinal): Longint;
+  stdcall; external 'bcrypt.dll' name 'BCryptGenRandom';
+
+{作用：生成一次性探测包。使用位置：发起探测及换代挑战。
+ 实现方法：随机源失效时保留零值，由调用方放弃本次探测。
+ 写入时间：2026-12-28 22:58。}
+class function TStableProbe.Create(ACommand: TStableProbeCommand; ATarget: UInt64): TStableProbe;
+const
+  SYSTEM_PREFERRED_RNG = 2;
+begin
+  Result := Default(TStableProbe);
+  Result.Header.Version := ProtocolVersion;
+  Result.Header.Kind := STABLE_PROBE_KIND;
+  Result.Header.Target := ATarget;
+  Result.Version := STABLE_PROBE_VERSION;
+  Result.Command := ACommand;
+  if StableSystemRandom(0, @Result.Nonce, SizeOf(Result.Nonce), SYSTEM_PREFERRED_RNG) <> 0 then
+    Result.Nonce := TGUID.Empty;
+end;
+
+{作用：校验探测线格式。使用位置：Transport 与 Connection 的控制入口。
+ 实现方法：先检查尺寸和原始命令值，非法组合不交给状态机。
+ 写入时间：2026-12-28 22:58。}
+class function TStableProbe.Decode(const AData: ICommData; out AValue: TStableProbe): Boolean;
+var
+  ABytes: TBytes;
+  AOffset, ACount: Integer;
+begin
+  Result := False;
+  AData.BorrowPayload(ABytes, AOffset, ACount);
+  if (ACount <> SizeOf(AValue)) or
+    not (ABytes[AOffset + SizeOf(TConnectionHeader) + SizeOf(Byte)] in
+    [Ord(spPing)..Ord(spReset)]) then
+    Exit;
+  Move(ABytes[AOffset], AValue, SizeOf(AValue));
+  if (AValue.Header.Version <> ProtocolVersion) or (AValue.Header.Kind <> STABLE_PROBE_KIND) or
+    (AValue.Header.Target = 0) or (AValue.Version <> STABLE_PROBE_VERSION) or
+    IsEqualGUID(AValue.Nonce, TGUID.Empty) then
+    Exit;
+  if AValue.Command in [spPing, spPong] then
+    Result := (AValue.OldId = 0) and (AValue.NewId = 0)
+  else
+    Result := (AValue.OldId <> 0) and (AValue.NewId <> 0) and (AValue.OldId <> AValue.NewId);
+  Result := Result and (IsEqualGUID(AValue.PeerId, TGUID.Empty) = (AValue.Command = spPing))
+    and (IsEqualGUID(AValue.BootId, TGUID.Empty) = (AValue.Command = spPing));
+end;
+
+{作用：提交一个完整的探测报文。使用位置：Stable 外侧发送 PIN。
+ 实现方法：复用握手包的头和载荷布局，不分配 Session。
+ 写入时间：2026-12-28 22:58。}
+procedure TStableProbe.Send(const APool: ICommDataPool; const AOutput: ICommSender;
+  const AEndpoint: TPeerEndpoint; ALocalSocketId: Cardinal);
+var
+  AData: ICommData;
+  ABytes: TBytes;
+begin
+  AData := APool.Acquire;
+  SetLength(ABytes, SizeOf(TStableProbe) - SizeOf(Header));
+  Move(Version, ABytes[0], Length(ABytes));
+  AData.SharePayload(ABytes);
+  AData.SetConnectionHeader(Header, SizeOf(Header));
+  AData.Endpoint := AEndpoint;
+  AData.LocalSocketId := ALocalSocketId;
+  AOutput.Send(AData);
+end;
 
 {作用：为一个连接代次生成非零入站编号。
  使用位置：首次初始化或同端点重连时。
@@ -329,7 +432,7 @@ end;
  实现方法：发布前保存端点与共享工厂引用，并进入等待握手状态。
  写入时间：2026-11-18 13:25。}
 procedure TStableConnection.Initialize(const AEndpoint: TPeerEndpoint;
-  const ADeliveredChannelsPool: IDeliveredChannelsPool);
+  const ADeliveredChannelsPool: IDeliveredChannelsPool; ALocalSocketId: Cardinal);
 var
   AInboundId: UInt64;
 begin
@@ -342,6 +445,7 @@ begin
     TInterlocked.Exchange(FCloseRequested, 0);
     Inc(FShared.LifecycleRevision);
     FEndpoint := AEndpoint;
+    FLocalSocketId := ALocalSocketId;
     FDeliveredChannelsPool := ADeliveredChannelsPool;
     FShared.InboundId := AInboundId;
     FStableDataTraceCount := 0;
@@ -594,6 +698,13 @@ begin
   Result := FEndpoint;
 end;
 
+{作用：读取连接固定的本地路径。使用位置：发送、索引和回收。
+  实现方法：借出后至归还前只读。写入时间：2026-12-29 11:08。}
+function TStableConnection.GetLocalSocketId: Cardinal;
+begin
+  Result := FLocalSocketId;
+end;
+
 {作用：读取连接当前生命周期状态。
  使用位置：Stable 管理连接创建、超时及重置时。
  实现方法：返回本对象持有的状态值。
@@ -710,6 +821,7 @@ begin
   AHeader.Kind := AKind;
   AHeader.Target := ATarget;
   AData.SetConnectionHeader(AHeader, SizeOf(AHeader));
+  AData.LocalSocketId := FLocalSocketId;
   AData.Endpoint := FEndpoint;
   AState.SendOutPin.Send(AData);
   if AKind = HelloPacket then
@@ -990,6 +1102,7 @@ begin
   AHeader.Target := AState.OutboundId;
   AData.Peer := AState.Peer;
   AData.SetConnectionHeader(AHeader, SizeOf(AHeader));
+  AData.LocalSocketId := FLocalSocketId;
   AData.Endpoint := FEndpoint;
   if (AStablePacketNo <> 0) and Assigned(AState.TraceHandler) then
     AState.TraceHandler(AState.PeerId, Format(
@@ -1087,7 +1200,7 @@ begin
         end;
       end;
     end;
-    if AHeader.Kind in [HelloPacket, HelloAckPacket,
+    if AHeader.Kind in [HelloPacket, HelloAckPacket, STABLE_PROBE_KIND,
       StableHelloPacket, StableHelloAckPacket] then
     begin
       AddEpochPacket(FControlQueue, AData, AState.LifecycleRevision);
@@ -1396,11 +1509,150 @@ begin
      UIntToStr(AHeader.Target), UIntToStr(AState.InboundId)]));
 end;
 
+{作用：记录换代裁决。使用位置：握手和挑战控制路径。
+ 实现方法：只记录端点、编号和原因，省略挑战值。
+ 写入时间：2026-12-28 22:58。}
+procedure TStableConnection.TraceRecovery(const AState: TStableConnectionShared;
+  const AAction: string; ARemoteId: UInt64);
+begin
+  if Assigned(AState.TraceHandler) then
+    AState.TraceHandler(AState.PeerId, Format(
+      'connection.recovery action=%s endpoint=%s:%d peer=%s local_id=%s old_id=%s new_id=%s',
+      [AAction, FEndpoint.IP, FEndpoint.Port, AState.PeerId, UIntToStr(AState.InboundId),
+       UIntToStr(AState.OutboundId), UIntToStr(ARemoteId)]));
+end;
+
+{作用：验证已有连接收到的冲突握手。使用位置：ReadHandshake。
+ 实现方法：保留原引擎，只缓存一个有固定期限的请求，重传时沿用随机值。
+ 写入时间：2026-12-28 22:58。}
+procedure TStableConnection.ChallengeHello(const AData: ICommData;
+  const AState: TStableConnectionShared; const AHello: THandshakeHeader; const ABytes: TBytes);
+var
+  AProbe: TStableProbe;
+  ANow: UInt64;
+  AViaRelay: Boolean;
+begin
+  ANow := GetTickCount64;
+  AViaRelay := AData.Context.ViaRelay;
+  AProbe := TStableProbe.Create(spChallenge, AState.InboundId);
+  if IsEqualGUID(AProbe.Nonce, TGUID.Empty) then
+    Exit;
+  AProbe.PeerId := AHello.PeerId;
+  AProbe.BootId := AHello.BootId;
+  AProbe.OldId := AState.OutboundId;
+  AProbe.NewId := AHello.InboundId;
+  // 关闭和本地换代可并发取消挑战。锁内只认领当前代的候选。
+  FSharedLock.Enter;
+  try
+    if not MatchesLifecycle(FShared, AState.LifecycleRevision) or
+      (FShared.OutboundId <> AState.OutboundId) then
+      Exit;
+    if ANow < FChallenge.Deadline then
+    begin
+      if (FChallenge.Probe.NewId <> AProbe.NewId) or
+        not IsEqualGUID(FChallenge.Probe.PeerId, AProbe.PeerId) or
+        not IsEqualGUID(FChallenge.Probe.BootId, AProbe.BootId) or
+        (FChallenge.ViaRelay <> AViaRelay) or
+        (ANow < FChallenge.LastSent + STABLE_CHALLENGE_RETRY_MS) then
+        Exit;
+      AProbe := FChallenge.Probe;
+    end
+    else
+    begin
+      FChallenge.Probe := AProbe;
+      FChallenge.Deadline := ANow + STABLE_CHALLENGE_MS;
+      FChallenge.Revision := AState.LifecycleRevision;
+      FChallenge.ViaRelay := AViaRelay;
+      FChallenge.Hello := ABytes;
+    end;
+    FChallenge.LastSent := ANow;
+  finally
+    FSharedLock.Leave;
+  end;
+  AProbe.Send(AState.Pool, AState.SendOutPin, FEndpoint, FLocalSocketId);
+  TraceRecovery(AState, 'challenge_sent', AProbe.NewId);
+end;
+
+{作用：按当前真实连接编号回答或消费挑战。使用位置：Stable 发送调度的控制队列。
+ 实现方法：旧编号仍在则保留，仅完整匹配的一次性 RESET 可重新提交候选握手。
+ 写入时间：2026-12-28 22:58。}
+procedure TStableConnection.ReadProbe(const AData: ICommData);
+var
+  AState: TStableConnectionShared;
+  AProbe, AExpected: TStableProbe;
+  AHello: TBytes;
+  ARequest: ICommData;
+  AAccepted, AViaRelay: Boolean;
+begin
+  if (AData.Endpoint.IP <> FEndpoint.IP) or (AData.Endpoint.Port <> FEndpoint.Port) or
+    not TStableProbe.Decode(AData, AProbe) then
+    Exit;
+  AState := ReadShared;
+  if not MatchesLifecycle(AState, 0) then
+    Exit;
+  if AProbe.Command = spChallenge then
+  begin
+    if AState.InboundId = AProbe.OldId then
+      AProbe.Command := spKeep
+    else if (AState.InboundId = AProbe.NewId) and
+      IsEqualGUID(AProbe.PeerId, StringToGUID(FLocalId)) and
+      IsEqualGUID(AProbe.BootId, StringToGUID(FBootId)) and
+      ((AState.OutboundId = 0) or (AState.OutboundId = AProbe.Header.Target)) then
+      AProbe.Command := spReset
+    else
+      Exit;
+    AProbe.Send(AState.Pool, AState.SendOutPin, FEndpoint, FLocalSocketId);
+    if AProbe.Command = spReset then
+      TraceRecovery(AState, 'reset_sent', AProbe.NewId)
+    else
+      TraceRecovery(AState, 'keep_sent', AProbe.NewId);
+    Exit;
+  end;
+  if not (AProbe.Command in [spKeep, spReset]) then
+    Exit;
+  AViaRelay := AData.Context.ViaRelay;
+  // 只消费一次。随后再次检查生命周期，旧回应不能覆盖正在关闭或已换代的连接。
+  FSharedLock.Enter;
+  try
+    AExpected := FChallenge.Probe;
+    AExpected.Command := AProbe.Command;
+    AAccepted := MatchesLifecycle(FShared, AState.LifecycleRevision) and
+      (FChallenge.Revision = AState.LifecycleRevision) and
+      (FShared.InboundId = AProbe.Header.Target) and (FShared.OutboundId = AProbe.OldId) and
+      (FChallenge.ViaRelay = AViaRelay) and
+      (GetTickCount64 < FChallenge.Deadline) and
+      CompareMem(@AExpected, @AProbe, SizeOf(AProbe));
+    if AAccepted then
+    begin
+      AHello := FChallenge.Hello;
+      FChallenge := Default(TStableChallenge);
+    end;
+  finally
+    FSharedLock.Leave;
+  end;
+  if not AAccepted then
+  begin
+    TraceRecovery(AState, 'stale_or_unmatched', AProbe.NewId);
+    Exit;
+  end;
+  if AProbe.Command = spKeep then
+  begin
+    TraceRecovery(AState, 'old_alive', AProbe.NewId);
+    Exit;
+  end;
+  ARequest := AState.Pool.Acquire;
+  ARequest.SharePayload(AHello);
+  ARequest.LocalSocketId := FLocalSocketId;
+  ARequest.Endpoint := FEndpoint;
+  ARequest.Context := AData.Context;
+  ReadHandshake(ARequest, AState.LifecycleRevision);
+end;
+
 {作用：校验对端握手并推进本连接的发送状态。
  使用位置：发送状态执行者从控制队列取出 HELLO 或 HELLO_ACK 后。
  实现方法：检查格式、版本、身份及旧编号；同端点新代次清空旧分片并按需发送应答。
  写入时间：2026-11-18 16:49。}
-procedure TStableConnection.ReadHandshake(const AData: ICommData);
+procedure TStableConnection.ReadHandshake(const AData: ICommData; AConfirmedRevision: UInt64);
 var
   ABytes: TBytes;
   AHeader: TConnectionHeader;
@@ -1422,10 +1674,15 @@ begin
     TraceHandshakeRejection(AData, AInitial, 'validate', 'closed');
     Exit;
   end;
-  if not MatchesLifecycle(AInitial, 0) then
+  if not MatchesLifecycle(AInitial, AConfirmedRevision) then
     Exit;
   ARevision := AInitial.LifecycleRevision;
   ABytes := AData.CopyPayload;
+  if (Length(ABytes) >= SizeOf(AHeader)) and (ABytes[1] = STABLE_PROBE_KIND) then
+  begin
+    ReadProbe(AData);
+    Exit;
+  end;
   if (Length(ABytes) < SizeOf(AHeader) + SizeOf(AHandshake) + 1) or
     (Length(ABytes) > 1200) then
   begin
@@ -1490,13 +1747,32 @@ begin
     Exit;
   if AReset then
   begin
+    if (AInitial.StableReady or (AInitial.State = scReady)) and (AConfirmedRevision = 0) then
+    begin
+      if AHeader.Kind in [HelloPacket, StableHelloPacket] then
+        ChallengeHello(AData, AInitial, AHandshake, ABytes)
+      else
+        TraceHandshakeRejection(AData, AInitial, 'validate', 'new_id_requires_hello');
+      Exit;
+    end;
+    if (AInitial.PeerId <> '') and not SameText(AInitial.PeerId, AId) then
+    begin
+      TraceRecovery(AInitial, 'peer_changed', ARemoteId);
+      if AConfirmedRevision <> 0 then
+        Close;
+      Exit;
+    end;
     if not AInitial.StableReady and (AHandshake.RotationReply = AInitial.InboundId) and
       (AInitial.PeerId = AId) and (AInitial.RemoteBoot = ABoot) then
       ALocalId := AInitial.InboundId
     else
       ALocalId := NewConnectionId;
     if not ResetEpoch(AInitial, ALocalId, ARemoteId, ARevision) then
+    begin
+      TraceRecovery(AInitial, 'reset_skipped', ARemoteId);
       Exit;
+    end;
+    TraceRecovery(AInitial, 'reset_committed', ARemoteId);
   end;
   if not Assigned(AInitial.ResolvePeer) then
   begin
@@ -1791,6 +2067,7 @@ begin
       Exit;
     APrevious := FShared;
     FResetInProgress := True;
+    FChallenge := Default(TStableChallenge);
     Inc(FShared.LifecycleRevision);
     ARevision := FShared.LifecycleRevision;
     FShared.State := scResetting;
@@ -1868,6 +2145,7 @@ begin
       Exit;
     FCloseInProgress := True;
     APrevious := FShared;
+    FChallenge := Default(TStableChallenge);
     FShared := Default(TStableConnectionShared);
     FShared.State := scClosed;
     FShared.LifecycleRevision := APrevious.LifecycleRevision + 1;
@@ -1912,6 +2190,7 @@ begin
   Close;
   FDeliveredChannelsPool := nil;
   FEndpoint := Default(TPeerEndpoint);
+  FLocalSocketId := 0;
   FLocalId := '';
   FLocalPeer := nil;
   FBootId := '';

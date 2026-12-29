@@ -4,7 +4,7 @@ interface
 
 uses
   System.SysUtils, FireDAC.Comp.Client, FireDAC.Phys.FB, P2P.Storage.Intf, P2P.Comm.Intf,
-  P2P.SharedFiles.Intf, P2P.Blog.Store;
+  P2P.SharedFiles.Intf, P2P.Blog.Store, P2P.Identity, Netel.Accounts;
 
 type
   TPeerEndpointScope = (pesLan, pesWan);
@@ -67,6 +67,8 @@ type
       const AName: string = ''): Boolean;
     procedure ImportWanPeers(const APeers: TArray<TStoredPeer>; const ALocalId: TGUID);
     function CreateBlogStore(const ALocalId: string): TBlogStore;
+    function IsAccountTransfer(const AId: string): Boolean;
+    function OpenAccounts(const APeer: TPeerPublicIdentity; AKey: TPeerIdentity): TNetelAccounts;
     function CreateFileRemovalIndex: TFileRemovalIndex;
     function ReadShares: TLocalShares;
     procedure SaveShare(const AShare: TLocalShare);
@@ -1186,6 +1188,27 @@ begin
     end;
   finally
     AItems.Free;
+  end;
+end;
+
+{作用：接通账号业务。使用位置：正式 Netel 的通讯所有者启动。
+ 实现方法：用同一 Firebird 连接装载账号数据。写入时间：2026-12-26 23:31。}
+function TFirebirdStore.OpenAccounts(const APeer: TPeerPublicIdentity;
+  AKey: TPeerIdentity): TNetelAccounts;
+begin
+  Result := TNetelAccounts.Create(FConnection, APeer, AKey);
+end;
+
+{作用：识别依赖账号的文件任务。使用位置：账号服务不可用时的文件恢复。
+ 实现方法：仅检查原任务编号，查询失败不放行。写入时间：2026-12-28 02:58。}
+function TFirebirdStore.IsAccountTransfer(const AId: string): Boolean;
+begin
+  try
+    Result := FConnection.ExecSQLScalar('select count(*) from NETEL_ACCOUNT_FILE_TARGET where TRANSFER_ID=?',
+      [AId]) <> 0;
+  except
+    on Exception do
+      Result := True;
   end;
 end;
 

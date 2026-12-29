@@ -8,6 +8,7 @@ uses
   P2P.SessionManager, P2P.Peer.Intf, P2P.PeerList, P2P.GroupSecurity;
 
 type
+  TAllowDirectPeer = function(const APeer: string): Boolean of object;
   TSessionFriendConfirmed = procedure(const APeerId: string) of object;
 
   TChatService = class(TInterfacedObject, IChatService, ISessionApplication, ICommReceiver)
@@ -62,6 +63,7 @@ type
     FProfileVersion: UInt64;
     FOnFriendConfirmed: TSessionFriendConfirmed;
     FOnPeerOffline: TSessionFriendConfirmed;
+    FAllowDirect: TAllowDirectPeer;
     FChats: TDictionary<string, TChatInfo>;
     FLastIncoming: TDictionary<string, Int64>;
     FLastMessages: TDictionary<string, TChatMessage>;
@@ -108,6 +110,7 @@ type
     function ReceiveProfile(const APeerId, AText: string): Boolean;
     property OnFriendConfirmed: TSessionFriendConfirmed write FOnFriendConfirmed;
     property OnPeerOffline: TSessionFriendConfirmed write FOnPeerOffline;
+    property AllowDirect: TAllowDirectPeer write FAllowDirect;
     function FriendProfiles: TArray<TPeerProfile>;
     property ProfileVersion: UInt64 read FProfileVersion;
     procedure SetIncomingBoardHandler(AHandler: TIncomingBoardHandler);
@@ -810,7 +813,8 @@ begin
   if AIsGroup then
     Exit(FChats.TryGetValue(AChatId, AChat) and AChat.IsGroup and not AChat.Closed and
       TGroupChatSession.HasMember(AChat.Members, APeerId));
-  Result := AChatId = TDirectChatSession.SharedId(FId, APeerId);
+  Result := (AChatId = TDirectChatSession.SharedId(FId, APeerId)) and
+    (not Assigned(FAllowDirect) or FAllowDirect(APeerId));
   if Result then
     OpenDirect(APeerId);
 end;
@@ -925,6 +929,10 @@ var
 begin
   if (AMessage.Kind = cmText) and (Trim(AMessage.Body) = '') then
     raise EArgumentException.Create('Chat text must not be empty');
+  if not AChat.IsGroup and Assigned(FAllowDirect) then
+    for APeerId in AChat.Members do
+      if (APeerId <> FId) and not FAllowDirect(APeerId) then
+        raise EInvalidOpException.Create('账号好友关系已停止，无法发送设备私聊');
   AMessage.MemberId := MemberNumber(AChat, FId);
   AMessage.Audience := Length(MemberList(AChat));
   AMessage.Sender := FId;
@@ -1181,7 +1189,8 @@ var
   AChat: TChatInfo;
 begin
   Result := FChats.TryGetValue(AChatId, AChat) and not AChat.Closed and
-    TGroupChatSession.HasMember(AChat.Members, APeerId);
+    TGroupChatSession.HasMember(AChat.Members, APeerId) and
+    (AChat.IsGroup or not Assigned(FAllowDirect) or FAllowDirect(APeerId));
 end;
 
 {作用：将一条已验证的消息写入数据库。使用位置：首次接收及入库重试。
@@ -1362,6 +1371,8 @@ var
 begin
   if (APeerId = FId) or not ValidId(APeerId) or (APeerId = GUIDToString(TGUID.Empty)) then
     raise EArgumentException.Create('请选择有效的其他联系人');
+  if Assigned(FAllowDirect) and not FAllowDirect(APeerId) then
+    raise EInvalidOpException.Create('请先在账号好友中恢复关系');
   if TEncoding.UTF8.GetByteCount(AMessage) > FriendMessageMaxBytes then
     raise EArgumentException.Create('验证消息最多 240 个 UTF-8 字节');
   for ARequest in FFriends.Values do
@@ -1599,7 +1610,8 @@ var
   ADecision: Integer;
   ARequest: TFriendRequest;
 begin
-  if not FContacts.ContainsKey(APeerId) or (Length(APayload) > 1800) then
+  if not FContacts.ContainsKey(APeerId) or (Length(APayload) > 1800) or
+    (Assigned(FAllowDirect) and not FAllowDirect(APeerId)) then
     Exit;
   AJson := TJSONObject.ParseJSONValue(TEncoding.UTF8.GetString(APayload, 1, Length(APayload) - 1));
   try

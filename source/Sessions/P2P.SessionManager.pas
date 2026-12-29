@@ -23,8 +23,9 @@ type
   TSessionRpcKind = (srkRequest = 1, srkResponse = 2);
   TSessionRpcReceiver = procedure(const APeerId: string; AKind: TSessionRpcKind;
     const AText: string) of object;
-  TSessionVpnControl = function(const APeerId: string; AProof: UInt64;
+  TSessionRequest = function(const APeerId: string; AProof: UInt64;
     const AText: string): Boolean of object;
+  TSessionVpnControl = TSessionRequest;
   TSessionSpeedTestReceiver = procedure(const APeerId: string; AProof: UInt64;
     const APayload: TBytes) of object;
   TSessionDatagramReceiver = procedure(const APeerId: string; AProof: UInt64;
@@ -48,6 +49,8 @@ type
   public
     LocalEpoch, RemoteEpoch, RpcProof: UInt64;
     PeerKeyText: string;
+    LocalFingerprint, ExpectedPeerFingerprint: string;
+    LocalPublicKey: TEccPublicKey;
   end;
 
   TSessionDatagramBinding = record
@@ -65,11 +68,13 @@ type
     ICommSender, ICommReceiver)
   private
     FOnHolePunchPacket: THolePunchPacketEvent;
+    FOnIntroduction: THolePunchPacketEvent;
     FRpcReceiver: TSessionRpcReceiver;
     FDesktopReceiver: TSessionDesktopReceiver;
     FRdpReceiver: TSessionDesktopReceiver;
     FVpnControl: TSessionVpnControl;
     FChatRpc: TSessionVpnControl;
+    FApplicationRequest: TSessionRequest;
     FChatEpoch: TChatEpochLookup;
     FVoiceControl: TSessionVpnControl;
     FVpnTrace: TSessionSecurityTrace;
@@ -99,6 +104,7 @@ type
     FOnLocalIdentity: TSessionIdentityLookup;
     FOnEpoch: TSessionEpochLookup;
     FOnSecurityTrace: TSessionSecurityTrace;
+    FOnSecurityFailureTrace: TSessionSecurityTrace;
     FOnStableSendTrace: TSessionSecurityTrace;
     FOnFileInviteTrace: TSessionSecurityTrace;
     FOnPeerReady: TSessionPeerReady;
@@ -136,6 +142,8 @@ type
     procedure NotifyFileOpenFailure(ABinding: TSessionBinding; AReason: TFileSessionOpenFailure);
     function IsTracedFileOffer(const AData: ICommData): Boolean;
     function NextSessionId(const APeerId: string): UInt64;
+    procedure QueueConnectionCommand(const ABytes: TBytes; const AEndpoint, ARelaySource,
+      ARelayServer: TPeerEndpoint; ALocalSocketId: Cardinal);
   public
     constructor Create(const ALocalId: string; const AConnections: IConnections);
     destructor Destroy; override;
@@ -144,8 +152,11 @@ type
     property SendInPin: ICommSender read GetSendInPin;
     property ReceiveInPin: ICommReceiver read GetReceiveInPin;
     property SendOutPin: ICommSender write FOutbound;
+    procedure SendIntroduction(const APeerId, AText: string);
+    property OnIntroduction: THolePunchPacketEvent write FOnIntroduction;
     property OnHolePunchPacket: THolePunchPacketEvent write FOnHolePunchPacket;
-    procedure SendHolePunch(const ABytes: TBytes; const AEndpoint, ARelaySource, ARelayServer: TPeerEndpoint);
+    procedure SendHolePunch(const ABytes: TBytes; const AEndpoint, ARelaySource,
+      ARelayServer: TPeerEndpoint; ALocalSocketId: Cardinal = 0);
     procedure SendConnectionCommand(const ABytes: TBytes; const AEndpoint, ARelaySource,
       ARelayServer: TPeerEndpoint);
     property ReceiveOutPin: ICommReceiver write FInbound;
@@ -169,6 +180,7 @@ type
     property VpnTrace: TSessionSecurityTrace write FVpnTrace;
     property VpnControl: TSessionVpnControl write FVpnControl;
     property ChatRpc: TSessionVpnControl write FChatRpc;
+    property ApplicationRequest: TSessionRequest write FApplicationRequest;
     property ChatEpoch: TChatEpochLookup write FChatEpoch;
     property VoiceControl: TSessionVpnControl write FVoiceControl;
     procedure BindDatagram(const APeerId: string; AChannel, AProof: UInt64;
@@ -186,10 +198,13 @@ type
     procedure ResetSecurity(const APeerId: string);
     function ReadGroupLink(const APeerId: string): TGroupLink;
     function SecurityMode(const APeerId: string): TPeerSecurityMode;
-    function SecurityStatus(const APeerId: string; out APeerAuthenticated: Boolean): TPeerSecurityMode;
+    function SecurityStatus(const APeerId: string; out APeerAuthenticated: Boolean): TPeerSecurityMode; overload;
+    function SecurityStatus(const APeerId: string; out APeerAuthenticated: Boolean;
+      out AFailure: TSecureHandshakeFailure): TPeerSecurityMode; overload;
     function PlainOverride(const APeerId: string): Boolean;
     procedure SetPlainOverride(const APeerId: string; AEnabled: Boolean);
     property OnSecurityTrace: TSessionSecurityTrace write FOnSecurityTrace;
+    property OnSecurityFailureTrace: TSessionSecurityTrace write FOnSecurityFailureTrace;
     property OnStableSendTrace: TSessionSecurityTrace write FOnStableSendTrace;
     property OnFileInviteTrace: TSessionSecurityTrace write FOnFileInviteTrace;
     property OnPeerReady: TSessionPeerReady write FOnPeerReady;
@@ -220,6 +235,8 @@ const
   INBOUND_BUSINESS_BATCH_LIMIT = 64;
   RPC_CONTROL_TAG = 128;
   RPC_SECURITY_TAG = 129;
+  INTRODUCTION_TAG = 132;
+  INTRODUCTION_MAX_BYTES = 4096;
   DESKTOP_CONTROL_TAG = 130;
   DESKTOP_MEDIA_CHANNEL: UInt64 = UInt64(1) shl 61;
   DESKTOP_MEDIA_LOCAL_TAG = 'desktop-media';
@@ -320,8 +337,9 @@ end;
 function TSessionManager.SecurityChannel(const APeerId: string): TSessionPeerSecurity;
 var
   ALocal, ARemote: UInt64;
-  AKeyText: string;
+  AKeyText, AFingerprint: string;
   AKey: TEccPublicKey;
+  AIdentity: TPeerPublicIdentity;
 begin
   Result := nil;
   if not Assigned(FOnEpoch) or not FOnEpoch(APeerId, ALocal, ARemote) then
@@ -335,18 +353,29 @@ begin
   UnbindDatagram(APeerId, 0);
   AKeyText := FOnPeerKey(APeerId);
   AKey := Default(TEccPublicKey);
+  AFingerprint := 'none';
   if AKeyText <> '' then
     try
       AKey := DecodePeerPublicKey(AKeyText);
+      if Assigned(FOnSecurityFailureTrace) then
+      begin
+        AIdentity.Key := AKey;
+        AFingerprint := AIdentity.Fingerprint;
+      end;
     except
       on EConvertError do
+      begin
         AKey := Default(TEccPublicKey);
+        AFingerprint := 'invalid';
+      end;
     end;
   Result := TSessionPeerSecurity.Create(StringToGUID(FLocalId), StringToGUID(APeerId),
     AKey, AKeyText <> '', PlainOverride(APeerId));
   Result.LocalEpoch := ALocal;
   Result.RemoteEpoch := ARemote;
   Result.PeerKeyText := AKeyText;
+  Result.ExpectedPeerFingerprint := AFingerprint;
+  Result.LocalFingerprint := 'not_requested';
   Inc(FNextRpcProof);
   Result.RpcProof := FNextRpcProof;
   FSecurePeers.AddOrSetValue(APeerId, Result);
@@ -540,13 +569,25 @@ end;
 function TSessionManager.SecurityStatus(const APeerId: string;
   out APeerAuthenticated: Boolean): TPeerSecurityMode;
 var
+  AFailure: TSecureHandshakeFailure;
+begin
+  Result := SecurityStatus(APeerId, APeerAuthenticated, AFailure);
+end;
+
+{作用：读取当前握手的具体失败原因。使用位置：通讯线程生成联系人状态快照。
+ 实现方法：同一次查找读取同一代次的模式、认证结果与失败原因。写入时间：2026-12-28 01:50。}
+function TSessionManager.SecurityStatus(const APeerId: string; out APeerAuthenticated: Boolean;
+  out AFailure: TSecureHandshakeFailure): TPeerSecurityMode;
+var
   AChannel: TSessionPeerSecurity;
 begin
+  AFailure := shfNone;
   AChannel := SecurityChannel(APeerId);
   if Assigned(AChannel) then
   begin
     Result := AChannel.Mode;
     APeerAuthenticated := AChannel.PeerAuthenticated;
+    AFailure := AChannel.Failure;
   end
   else
   begin
@@ -599,6 +640,26 @@ begin
   end;
 end;
 
+{作用：提交设备介绍。使用位置：通讯线程的首次身份交换。
+ 实现方法：独立限长标记走有序 Stable，仅传递应用签名的介绍和应答。写入时间：2026-12-28 22:46。}
+procedure TSessionManager.SendIntroduction(const APeerId, AText: string);
+var
+  AData: ICommData;
+  AContext: TCommContext;
+  ABytes: TBytes;
+begin
+  ABytes := TEncoding.UTF8.GetBytes(AText);
+  if (Length(ABytes) = 0) or (Length(ABytes) > INTRODUCTION_MAX_BYTES) then
+    Exit;
+  AData := FPool.Acquire;
+  AContext := Default(TCommContext);
+  AContext.PeerId := APeerId;
+  AData.Context := AContext;
+  AData.RequiresStable := True;
+  AData.SharePayload(TBytes.Create(INTRODUCTION_TAG) + ABytes);
+  Forward(AData, 0, True);
+end;
+
 {作用：发送 Session 0 密钥协商调用。使用位置：当前代次的安全握手。
  实现方法：按握手阶段构造 JSON-RPC 请求、响应或错误。写入时间：2026-12-02 01:02。}
 procedure TSessionManager.SendSecurity(const APeerId: string; const AFrame: TBytes);
@@ -642,6 +703,7 @@ var
   AJson: TJSONObject;
   AChannel: TSessionPeerSecurity;
   AIdentity: TPeerIdentity;
+  APublic: TPeerPublicIdentity;
   AMode: TPeerSecurityMode;
   AOperation: string;
   ANumber: Integer;
@@ -701,9 +763,35 @@ begin
     end;
     AIdentity := nil;
     if (AChannel.Mode = psPending) and (AFrame[0] in [1, 2]) then
+    begin
       AIdentity := FOnLocalIdentity;
+      if Assigned(FOnSecurityFailureTrace) then
+        if Assigned(AIdentity) then
+        begin
+          AChannel.LocalPublicKey := AIdentity.PublicKey;
+          APublic.Key := AChannel.LocalPublicKey;
+          AChannel.LocalFingerprint := APublic.Fingerprint;
+        end
+        else
+          AChannel.LocalFingerprint := 'unavailable';
+    end;
     AMode := AChannel.Mode;
-    AReply := AChannel.HandleHandshake(AFrame, AIdentity);
+    try
+      AReply := AChannel.HandleHandshake(AFrame, AIdentity);
+    except
+      on AError: Exception do
+      begin
+        if Assigned(FOnSecurityFailureTrace) then
+          FOnSecurityFailureTrace(Format('security.exception peer=%s step=%d local_epoch=%u remote_epoch=%u class=%s',
+            [AId, AFrame[0], AChannel.LocalEpoch, AChannel.RemoteEpoch, AError.ClassName]));
+        raise;
+      end;
+    end;
+    if Assigned(FOnSecurityFailureTrace) and (AMode = psPending) and (AChannel.Failure <> shfNone) then
+      FOnSecurityFailureTrace(Format('security.failed peer=%s step=%d mode=%d local_epoch=%u remote_epoch=%u %s ' +
+        'local_fp=%s expected_peer_fp=%s', [AId, AFrame[0], Ord(AChannel.Mode), AChannel.LocalEpoch,
+        AChannel.RemoteEpoch, AChannel.FailureDetails, AChannel.LocalFingerprint, AChannel.ExpectedPeerFingerprint]) +
+        AChannel.SignatureDiagnostics(AChannel.LocalPublicKey));
     if Assigned(FOnSecurityTrace) then
       FOnSecurityTrace(Format('security.received peer=%s step=%d mode=%d authenticated=%d',
         [AId, AFrame[0], Ord(AChannel.Mode), Ord(AChannel.PeerAuthenticated)]));
@@ -1243,7 +1331,8 @@ var
   APreviousProof: UInt64;
   AText: string;
 begin
-  if not Assigned(FRpcReceiver) and not Assigned(FVpnControl) and not Assigned(FVoiceControl) and not Assigned(FChatRpc) then
+  if not Assigned(FRpcReceiver) and not Assigned(FVpnControl) and not Assigned(FVoiceControl) and
+    not Assigned(FChatRpc) and not Assigned(FApplicationRequest) then
   begin
     Control(AData);
     Exit;
@@ -1263,6 +1352,9 @@ begin
   if (AKind = Byte(srkRequest)) and (ACount > RPC_HEADER_SIZE + RPC_MAX_TEXT_BYTES) then
     Exit;
   AText := TEncoding.UTF8.GetString(ABytes, RPC_HEADER_SIZE, ACount - RPC_HEADER_SIZE);
+  if (AKind = Byte(srkRequest)) and (ARpcProof <> 0) and Assigned(FApplicationRequest) and
+    FApplicationRequest(AData.Context.PeerId, ARpcProof, AText) then
+    Exit;
   if Assigned(FChatRpc) and (ARpcProof <> 0) and
     ((AKind = Byte(srkRequest)) = AText.StartsWith('{"jsonrpc":"2.0","method":"PullMessages"')) and
     FChatRpc(AData.Context.PeerId, ARpcProof, AText) then
@@ -1468,9 +1560,9 @@ end;
  实现方法：附加零号 VarInt，经既有 Stable 发送 Pin 交给 Connection 层。
  写入时间：2026-11-29 01:00。}
 procedure TSessionManager.SendHolePunch(const ABytes: TBytes;
-  const AEndpoint, ARelaySource, ARelayServer: TPeerEndpoint);
+  const AEndpoint, ARelaySource, ARelayServer: TPeerEndpoint; ALocalSocketId: Cardinal);
 begin
-  SendConnectionCommand(ABytes, AEndpoint, ARelaySource, ARelayServer);
+  QueueConnectionCommand(ABytes, AEndpoint, ARelaySource, ARelayServer, ALocalSocketId);
 end;
 
 {作用：提交独立的 Session 0 非 Stable 命令。使用位置：打洞与超级节点验证。
@@ -1478,6 +1570,14 @@ end;
  写入时间：2026-12-13 13:35。}
 procedure TSessionManager.SendConnectionCommand(const ABytes: TBytes;
   const AEndpoint, ARelaySource, ARelayServer: TPeerEndpoint);
+begin
+  QueueConnectionCommand(ABytes, AEndpoint, ARelaySource, ARelayServer, 0);
+end;
+
+{作用：封装建连前 Session 0 命令。使用位置：打洞和节点验证共用入口。
+  实现方法：本地路径仅写入 ICommData 属性，不写入载荷。写入时间：2026-12-29 11:31。}
+procedure TSessionManager.QueueConnectionCommand(const ABytes: TBytes;
+  const AEndpoint, ARelaySource, ARelayServer: TPeerEndpoint; ALocalSocketId: Cardinal);
 var
   AData: ICommData;
   AContext: TCommContext;
@@ -1490,6 +1590,7 @@ begin
   AContext.RelayServer := ARelayServer;
   AData.Context := AContext;
   AData.Endpoint := AEndpoint;
+  AData.LocalSocketId := ALocalSocketId;
   AData.SharePayload(ABytes);
   AHeader := 0;
   AData.PushHeader(AHeader, SizeOf(AHeader));
@@ -1538,6 +1639,16 @@ begin
     if (AId = VPN_DATAGRAM_CHANNEL) or (AId = VOICE_DATAGRAM_CHANNEL) or
       (AId = GROUP_VOICE_DATAGRAM_CHANNEL) then
       Exit;
+    if (AId = 0) and (ABytes[AHeaderSize] = INTRODUCTION_TAG) then
+    begin
+      if AData.RequiresStable and (ACount > AHeaderSize + 1) and
+        (ACount <= AHeaderSize + 1 + INTRODUCTION_MAX_BYTES) and Assigned(FOnIntroduction) then
+      begin
+        AData.Consume(1);
+        FOnIntroduction(AData);
+      end;
+      Exit;
+    end;
     if (AId = 0) and (ABytes[AHeaderSize] = RPC_SECURITY_TAG) then
     begin
       ReceiveSecurity(AData);

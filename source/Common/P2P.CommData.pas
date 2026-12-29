@@ -10,6 +10,7 @@ type
   private
     FPeer: IPeer;
     FEndpoint: TPeerEndpoint;
+    FLocalSocketId: Cardinal;
     FRequiresStable: Boolean;
     FDeliveryAccepted: Boolean;
     FReceivePending: Integer;
@@ -29,6 +30,8 @@ type
     function GetPeer: IPeer;
     procedure SetPeer(const AValue: IPeer);
     function GetEndpoint: TPeerEndpoint;
+    function GetLocalSocketId: Cardinal;
+    procedure SetLocalSocketId(AValue: Cardinal);
     procedure SetEndpoint(const AValue: TPeerEndpoint);
     function GetContext: TCommContext;
     procedure SetContext(const AValue: TCommContext);
@@ -59,6 +62,20 @@ implementation
 
 uses
   System.SyncObjs;
+
+{作用：读取本地收发路径。使用位置：UDP 和 Stable 分派。
+  实现方法：读取独立标量，不访问载荷。写入时间：2026-12-29 11:08。}
+function TCommData.GetLocalSocketId: Cardinal;
+begin
+  Result := FLocalSocketId;
+end;
+
+{作用：指定本地收发路径。使用位置：组包和接收入队前。
+  实现方法：只保存 Socket 实例编号。写入时间：2026-12-29 11:08。}
+procedure TCommData.SetLocalSocketId(AValue: Cardinal);
+begin
+  FLocalSocketId := AValue;
+end;
 
 {作用：读取目标 Peer 引用。
  使用位置：上层发送路由或诊断。
@@ -368,6 +385,7 @@ end;
  写入时间：2026-11-18 00:25（补注）。}
 procedure TCommData.Reset;
 begin
+  FLocalSocketId := 0;
   FHasPeer := False;
   FHasEndpoint := False;
   FHasContext := False;

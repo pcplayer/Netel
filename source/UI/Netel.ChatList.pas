@@ -97,6 +97,8 @@ begin
   FMenuChatId := '';
   if AHandled then
     Exit;
+  PinChatAction.Enabled := not ARow.IsAccountChat;
+  DeleteChatAction.Enabled := not ARow.IsAccountChat;
   FMenuChatId := ARow.Id;
   if ARow.Pinned then
     PinChatAction.Caption := '取消置顶'

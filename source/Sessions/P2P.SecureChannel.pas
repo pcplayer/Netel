@@ -11,6 +11,9 @@ const
 
 type
   TPeerSecurityMode = (psPending, psPlain, psEncrypted, psFailed, psSignatureFailed);
+  TSecureHandshakeFailure = (shfNone, shfPeerRefused, shfVersionMismatch, shfInvalidPolicy,
+    shfPolicyConflict, shfLocalIdentityUnavailable, shfSignatureInvalid, shfKeySetupFailed,
+    shfKeyConfirmationFailed);
 
   TPeerChallenge = packed record
     Nonce: TSha256Digest;
@@ -32,17 +35,21 @@ type
     FSendSequence, FReceiveHigh: UInt64;
     FReceived: TArray<UInt64>;
     FMode: TPeerSecurityMode;
+    FFailure: TSecureHandshakeFailure;
+    FPeerVersion, FPeerPolicy: Integer;
     FStage: Byte;
     FStartedAt, FSentAt: UInt64;
-    FLastIncoming, FLastReply: TBytes;
+    FLastIncoming, FLastReply, FRejectedReply: TBytes;
     function Transcript(ARole: Byte): TBytes;
     procedure GenerateChallenge(out AChallenge: TPeerChallenge; AWithKey: Boolean);
     function NegotiatePolicy(ARemotePolicy: Byte): Boolean;
+    function CheckNegotiation(AVersion, APolicy: Byte; AIdentity: TPeerIdentity): TSecureHandshakeFailure;
     function VerifyPeer(ARole: Byte; const ASignature: TEccSignature): Boolean;
     function GetPeerAuthenticated: Boolean;
     function DeriveKeys(const ARemote: TEccPublicKey): Boolean;
     function Confirmation(ARole: Byte): TSha256Digest;
-    procedure Fail(AMode: TPeerSecurityMode = psFailed);
+    procedure Fail(AMode: TPeerSecurityMode = psFailed; AReason: TSecureHandshakeFailure = shfNone);
+    function Refuse(AReason: TSecureHandshakeFailure): TBytes;
     function AdvanceHandshake(const AFrame: TBytes; AIdentity: TPeerIdentity): TBytes;
   public
     constructor Create(const ALocalId, ARemoteId: TGUID; const ARemoteKey: TEccPublicKey;
@@ -54,6 +61,9 @@ type
     function Seal(AId: UInt64; const APlain: TBytes): TBytes;
     function Open(AId: UInt64; const ARecord: TBytes; out APlain: TBytes): Boolean;
     function AllowsInboundPlain: Boolean;
+    function FailureDetails: string;
+    function SignatureDiagnostics(const ALocalKey: TEccPublicKey): string;
+    property Failure: TSecureHandshakeFailure read FFailure;
     property Mode: TPeerSecurityMode read FMode;
     property PeerAuthenticated: Boolean read GetPeerAuthenticated;
   end;
@@ -61,7 +71,7 @@ type
 implementation
 
 uses
-  Winapi.Windows, mormot.core.base;
+  System.Classes, Winapi.Windows, mormot.core.base;
 
 const
   HANDSHAKE_VERSION = 2;
@@ -141,6 +151,8 @@ constructor TSecureChannel.Create(const ALocalId, ARemoteId: TGUID;
   const ARemoteKey: TEccPublicKey; ARequiresKey, AForcePlain: Boolean);
 begin
   inherited Create;
+  FPeerVersion := -1;
+  FPeerPolicy := -1;
   FInitiator := CompareStr(GUIDToString(ALocalId), GUIDToString(ARemoteId)) < 0;
   if FInitiator then
   begin
@@ -162,13 +174,106 @@ end;
 
 {作用：清除会话秘密。使用位置：连接关闭或认证失败。
  实现方法：清零临时私钥、确认及传输密钥。写入时间：2026-12-02 01:02。}
-procedure TSecureChannel.Fail(AMode: TPeerSecurityMode);
+procedure TSecureChannel.Fail(AMode: TPeerSecurityMode; AReason: TSecureHandshakeFailure);
 begin
   FMode := AMode;
+  FFailure := AReason;
   FillZero(FPrivate, SizeOf(FPrivate));
   FillZero(FSendKey);
   FillZero(FReceiveKey);
   FillZero(FConfirmKey);
+end;
+
+{作用：记录失败并返回现有拒绝报文。使用位置：握手对端检查未通过。
+ 实现方法：保留签名失败专用状态并清理会话秘密。写入时间：2026-12-28 00:42。}
+function TSecureChannel.Refuse(AReason: TSecureHandshakeFailure): TBytes;
+begin
+  if AReason = shfSignatureInvalid then
+    Fail(psSignatureFailed, AReason)
+  else
+    Fail(psFailed, AReason);
+  Result := TBytes.Create(Ord(shRefuse));
+end;
+
+{作用：导出非敏感的失败详情。使用位置：通讯线程连接日志。
+ 实现方法：输出固定原因和版本、模式枚举值。写入时间：2026-12-28 00:42。}
+function TSecureChannel.FailureDetails: string;
+const
+  AReasons: array[TSecureHandshakeFailure] of string = ('none', 'peer_refused',
+    'protocol_version_mismatch', 'invalid_peer_policy', 'policy_conflict',
+    'local_identity_unavailable', 'peer_signature_invalid', 'session_key_setup_failed',
+    'key_confirmation_failed');
+begin
+  Result := Format('reason=%s expected_version=%d peer_version=%d local_policy=%d peer_policy=%d',
+    [AReasons[FFailure], HANDSHAKE_VERSION, FPeerVersion, FLocalPolicy, FPeerPolicy]);
+end;
+
+{作用：提取公开握手数据的比对标记。使用位置：设备验签失败诊断。
+ 实现方法：取 SHA-256 摘要前 12 字节转成十六进制，仅用于日志关联。写入时间：2026-12-28 01:59。}
+function DiagnosticTag(const ADigest: TSha256Digest): string;
+const
+  TAG_BYTES = 12;
+begin
+  SetLength(Result, TAG_BYTES * 2);
+  BinToHex(@ADigest, PChar(Result), TAG_BYTES);
+end;
+
+{作用：核对被拒绝的设备签名。使用位置：握手失败后的本地日志。
+ 实现方法：匹配签名帧的角色和阶段，签名端用原设备公钥复核，诊断结果只用于显示。
+ 写入时间：2026-12-28 01:59。}
+function TSecureChannel.SignatureDiagnostics(const ALocalKey: TEccPublicKey): string;
+var
+  AFrame, AInput: TBytes;
+  AReply: TSecureReply;
+  AFinish: TSecureFinish;
+  ASignature: TEccSignature;
+  AHash: TEccHash;
+  ARole: Byte;
+begin
+  Result := '';
+  case FFailure of
+    shfPeerRefused: AFrame := FRejectedReply;
+    shfSignatureInvalid: AFrame := FLastIncoming;
+  else
+    Exit;
+  end;
+  if (Length(AFrame) = 0) or not FEncrypted then
+    Exit;
+  try
+    case AFrame[0] of
+      Ord(shReply):
+        begin
+          if (Length(AFrame) <> SizeOf(AReply)) or (FFirstPolicy <> POLICY_VERIFY_PEER) then
+            Exit;
+          Move(AFrame[0], AReply, SizeOf(AReply));
+          ASignature := AReply.Signature;
+          ARole := RESPONDER_ROLE;
+        end;
+      Ord(shFinish):
+        begin
+          if (Length(AFrame) <> SizeOf(AFinish)) or (FSecondPolicy <> POLICY_VERIFY_PEER) then
+            Exit;
+          Move(AFrame[0], AFinish, SizeOf(AFinish));
+          ASignature := AFinish.Signature;
+          ARole := INITIATOR_ROLE;
+        end;
+    else
+      Exit;
+    end;
+    AInput := Transcript(ARole);
+    AHash := Sha256Digest(Pointer(AInput), Length(AInput));
+    Result := Format(' signed_step=%d input_tag=%s signature_tag=%s',
+      [AFrame[0], DiagnosticTag(AHash), DiagnosticTag(Sha256Digest(@ASignature, SizeOf(ASignature)))]);
+    if FFailure = shfSignatureInvalid then
+      Result := Result + ' direction=received'
+    else if Ecc256r1Verify(ALocalKey, AHash, ASignature) then
+      Result := Result + ' direction=sent self_check=pass'
+    else
+      Result := Result + ' direction=sent self_check=failed';
+  except
+    on Exception do
+      Result := ' signature_check=unavailable';
+  end;
 end;
 
 {作用：释放连接密码状态。使用位置：连接失效。
@@ -233,6 +338,24 @@ begin
   APolicies := FLocalPolicy or ARemotePolicy;
   Result := APolicies <> (POLICY_VERIFY_PEER or POLICY_FORCE_PLAIN);
   FEncrypted := APolicies = POLICY_VERIFY_PEER;
+end;
+
+{作用：检查首帧或应答的协商条件。使用位置：处理握手第 1、2 步。
+ 实现方法：按原顺序区分版本、模式和签名身份失败。写入时间：2026-12-28 00:42。}
+function TSecureChannel.CheckNegotiation(AVersion, APolicy: Byte;
+  AIdentity: TPeerIdentity): TSecureHandshakeFailure;
+begin
+  FPeerVersion := AVersion;
+  FPeerPolicy := APolicy;
+  if AVersion <> HANDSHAKE_VERSION then
+    Exit(shfVersionMismatch);
+  if not (APolicy in [0, POLICY_VERIFY_PEER, POLICY_FORCE_PLAIN]) then
+    Exit(shfInvalidPolicy);
+  if not NegotiatePolicy(APolicy) then
+    Exit(shfPolicyConflict);
+  if (APolicy = POLICY_VERIFY_PEER) and not Assigned(AIdentity) then
+    Exit(shfLocalIdentityUnavailable);
+  Result := shfNone;
 end;
 
 {作用：验证已绑定的对端身份。使用位置：加密握手。
@@ -371,13 +494,15 @@ var
   AReply: TSecureReply;
   AFinish: TSecureFinish;
   AConfirm: TSecureConfirm;
+  AFailure: TSecureHandshakeFailure;
 begin
   Result := nil;
   if (FMode <> psPending) or (Length(AFrame) = 0) then
     Exit;
   if (Length(AFrame) = 1) and (AFrame[0] = Byte(shRefuse)) then
   begin
-    Fail;
+    FRejectedReply := FLastReply;
+    Fail(psFailed, shfPeerRefused);
     Exit;
   end;
   case AFrame[0] of
@@ -386,12 +511,9 @@ begin
         if FInitiator or (FStage <> 0) or (Length(AFrame) <> SizeOf(AHello)) then
           Exit;
         Move(AFrame[0], AHello, SizeOf(AHello));
-        if (AHello.Version <> HANDSHAKE_VERSION) or not NegotiatePolicy(AHello.Policy) or
-          ((FFirstPolicy = POLICY_VERIFY_PEER) and not Assigned(AIdentity)) then
-        begin
-          Fail;
-          Exit(TBytes.Create(Ord(shRefuse)));
-        end;
+        AFailure := CheckNegotiation(AHello.Version, AHello.Policy, AIdentity);
+        if AFailure <> shfNone then
+          Exit(Refuse(AFailure));
         FFirst := AHello.Challenge;
         GenerateChallenge(FSecond, FEncrypted);
         AReply := Default(TSecureReply);
@@ -403,10 +525,7 @@ begin
         if FEncrypted then
         begin
           if not DeriveKeys(FFirst.Key) then
-          begin
-            Fail;
-            Exit(TBytes.Create(Ord(shRefuse)));
-          end;
+            Exit(Refuse(shfKeySetupFailed));
           if FFirstPolicy = POLICY_VERIFY_PEER then
             AReply.Signature := AIdentity.Sign(Transcript(RESPONDER_ROLE));
         end;
@@ -420,27 +539,18 @@ begin
         Move(AFrame[0], AReply, SizeOf(AReply));
         if not EqualDigest(AReply.Echo, FFirst.Nonce) then
           Exit;
-        if (AReply.Version <> HANDSHAKE_VERSION) or not NegotiatePolicy(AReply.Policy) or
-          ((FSecondPolicy = POLICY_VERIFY_PEER) and not Assigned(AIdentity)) then
-        begin
-          Fail;
-          Exit(TBytes.Create(Ord(shRefuse)));
-        end;
+        AFailure := CheckNegotiation(AReply.Version, AReply.Policy, AIdentity);
+        if AFailure <> shfNone then
+          Exit(Refuse(AFailure));
         FSecond := AReply.Challenge;
         AFinish := Default(TSecureFinish);
         AFinish.Kind := Ord(shFinish);
         if FEncrypted then
         begin
           if not VerifyPeer(RESPONDER_ROLE, AReply.Signature) then
-          begin
-            Fail(psSignatureFailed);
-            Exit(TBytes.Create(Ord(shRefuse)));
-          end;
+            Exit(Refuse(shfSignatureInvalid));
           if not DeriveKeys(FSecond.Key) then
-          begin
-            Fail;
-            Exit(TBytes.Create(Ord(shRefuse)));
-          end;
+            Exit(Refuse(shfKeySetupFailed));
           if FSecondPolicy = POLICY_VERIFY_PEER then
             AFinish.Signature := AIdentity.Sign(Transcript(INITIATOR_ROLE));
           AFinish.Confirmation := Confirmation(INITIATOR_ROLE);
@@ -462,15 +572,9 @@ begin
         if FEncrypted then
         begin
           if not EqualDigest(AFinish.Confirmation, Confirmation(INITIATOR_ROLE)) then
-          begin
-            Fail;
-            Exit(TBytes.Create(Ord(shRefuse)));
-          end;
+            Exit(Refuse(shfKeyConfirmationFailed));
           if not VerifyPeer(INITIATOR_ROLE, AFinish.Signature) then
-          begin
-            Fail(psSignatureFailed);
-            Exit(TBytes.Create(Ord(shRefuse)));
-          end;
+            Exit(Refuse(shfSignatureInvalid));
           AConfirm.Confirmation := Confirmation(RESPONDER_ROLE);
           FillZero(FConfirmKey);
           FMode := psEncrypted;
@@ -493,7 +597,7 @@ begin
         begin
           if not EqualDigest(AConfirm.Confirmation, Confirmation(RESPONDER_ROLE)) then
           begin
-            Fail;
+            Fail(psFailed, shfKeyConfirmationFailed);
             Exit;
           end;
           FillZero(FConfirmKey);

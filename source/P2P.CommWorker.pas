@@ -4,11 +4,21 @@ interface
 
 uses
   Winapi.Windows, System.Classes, System.SysUtils, System.SyncObjs, System.Generics.Collections,
-  P2P.Application, P2P.Chat.Intf, P2P.Connection.Intf, P2P.FileTransfers.Intf, P2P.Stable.Intf,
+  Netel.AccountProof, P2P.Application, P2P.Chat.Intf, P2P.Connection.Intf, P2P.FileTransfers.Intf, P2P.Stable.Intf,
   P2P.Comm.Intf, P2P.FirebirdStore, P2P.Settings, P2P.Board.Data, P2P.Peer.Intf;
 
 type
+  TDeviceChoice = record
+    Peer, LabelText, Token, Certificate: string;
+    Online, Member: Boolean;
+  end;
+
   TCommView = record
+    AccountId, InviteId, InviteNote, SentInvite, AccountStatus: string;
+    AccountRevision: Int64;
+    AccountDevices: TArray<TDeviceChoice>;
+    InactivePeers: TArray<string>;
+    AccountManager: Boolean;
     LocalProfile: TPeerProfile;
     CanPublishUpdate: Boolean;
     UiState: string;
@@ -45,7 +55,7 @@ type
     end;
   private
     FConfig, FAppVersion: string;
-    FUseNetelUiState: Boolean;
+    FUseNetelUiState, FEnableAccounts: Boolean;
     FInitialUiState, FFinalUiState: string;
     FLock: TCriticalSection;
     FWake, FStopWake: TEvent;
@@ -76,7 +86,8 @@ type
     procedure Execute; override;
   public
     constructor Create(const AConfig: string; AUseNetelUiState: Boolean = False;
-      const AAppVersion: string = ''; const AOwner: ICommOwner = nil);
+      const AAppVersion: string = ''; const AOwner: ICommOwner = nil;
+      AEnableAccounts: Boolean = False);
     function AcceptingCommands: Boolean;
     procedure SetFinalUiState(const AText: string);
     destructor Destroy; override;
@@ -116,12 +127,13 @@ const
 {作用：创建通讯 Worker。使用位置：窗体启动通讯时。
  实现方法：初始化有界命令缓冲区，等待调用方启动。写入时间：2026-12-20 20:23（补注）。}
 constructor TCommWorker.Create(const AConfig: string; AUseNetelUiState: Boolean;
-  const AAppVersion: string; const AOwner: ICommOwner);
+  const AAppVersion: string; const AOwner: ICommOwner; AEnableAccounts: Boolean);
 begin
   inherited Create(True);
   FOwner := AOwner;
   FConfig := AConfig;
   FUseNetelUiState := AUseNetelUiState;
+  FEnableAccounts := AEnableAccounts;
   FAppVersion := AAppVersion;
   FLock := TCriticalSection.Create;
   FWake := TEvent.Create(nil, False, False, '');
@@ -459,7 +471,7 @@ begin
     var
       AText: string;
     begin
-      ACore.Chat.Invite(AChatId, APeerId);
+      ACore.InviteConversationMember(AChatId, APeerId);
       if ACore.Sessions.IsOnline(APeerId) then
         AText := Format('已添加「%s」，正在同步群状态', [APeerName])
       else
@@ -479,8 +491,38 @@ var
   AView: TCommView;
   ANotify: Boolean;
   AIndex: Integer;
+  ARoster: TAccountRoster;
+  ADevice: TAccountDevice;
+  AChoice: TDeviceChoice;
 begin
+  AView := Default(TCommView);
   AView.LocalProfile := ACore.LocalProfile;
+  if Assigned(ACore.Accounts) then
+  begin
+    ARoster := ACore.Accounts.Snapshot;
+    AView.AccountId := ARoster.AccountId;
+    AView.AccountManager := ACore.Accounts.IsManager;
+    AView.AccountRevision := ARoster.Revision;
+    AView.InviteId := ACore.Accounts.PendingId;
+    AView.InviteNote := ACore.Accounts.PendingNote;
+    AView.SentInvite := ACore.Accounts.Outgoing;
+    AView.AccountStatus := ACore.Accounts.DeviceStatus;
+    for ADevice in ARoster.Devices do
+      if ADevice.PeerId <> AView.LocalProfile.PeerId then
+      begin
+        AChoice.Peer := ADevice.PeerId;
+        AChoice.Certificate := ADevice.CertificateId;
+        AChoice.Token := ACore.Accounts.DeviceToken(AChoice.Peer);
+        AChoice.Member := ADevice.Role = ACCOUNT_DEVICE_MEMBER;
+        AChoice.Online := ACore.DeviceOnline(AChoice.Peer);
+        AChoice.LabelText := ADevice.Name + '  ·  ' + Copy(AChoice.Peer, 31, 7);
+        if AChoice.Online then
+          AChoice.LabelText := AChoice.LabelText + '  ·  在线'
+        else
+          AChoice.LabelText := AChoice.LabelText + '  ·  离线或未认证';
+        AView.AccountDevices := AView.AccountDevices + [AChoice];
+      end;
+  end;
   AView.CanPublishUpdate := ACore.CanPublishUpdate;
   AView.UiState := FInitialUiState;
   AView.ProfileVersion := ACore.ProfileVersion;
@@ -491,12 +533,14 @@ begin
   AView.ChatBubbleVariants := ACore.Settings.ChatBubbleVariants;
   AView.DiscoveryServer := ACore.DiscoveryServerEndpoint;
   AView.WorkingParameters := ACore.WorkingParameters;
-  AView.Version := ACore.Chat.Version;
+  AView.Version := ACore.ConversationVersion;
   AView.Contacts := ACore.Chat.Contacts;
   SetLength(AView.PeerLinks, Length(AView.Contacts));
   for AIndex := 0 to High(AView.Contacts) do
     AView.PeerLinks[AIndex] := ACore.PeerLink(AView.Contacts[AIndex]);
-  AView.Chats := ACore.Chat.Chats;
+  AView.Chats := ACore.ConversationViews;
+  if Assigned(ACore.Accounts) then
+    AView.InactivePeers := ACore.Accounts.InactivePeers;
   AView.FriendRequests := ACore.Chat.FriendRequests;
   AView.Files := ACore.Files.Snapshot;
 {$IFDEF NETEL_RATE_TEST}
@@ -645,7 +689,8 @@ var
   ATimer: THandle;
 begin
   try
-    ACore := TP2PApplication.Create(FConfig, nil, True, FWake, True, True, True, FAppVersion);
+    ACore := TP2PApplication.Create(FConfig, nil, True, FWake, True, True, True, FAppVersion,
+      FEnableAccounts);
     ATimer := CreateWaitableTimerEx(nil, nil, WaitableTimerHighResolution, Winapi.Windows.SYNCHRONIZE or TimerModifyState);
     try
       ACore.Files.SetRemovalNotice(ReportFileNotice);

@@ -13,6 +13,7 @@ const
   StablePacket = 4;
   StableHelloPacket = 5;
   StableHelloAckPacket = 6;
+  ProbePacket = 10;
   CHAT_TYPED_MARKER = 0;
   CHAT_IMAGE_MAX_BYTES = 240 * 1024;
   CHAT_IMAGE_MAX_DIMENSION = 1600;

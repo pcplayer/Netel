@@ -380,6 +380,7 @@ begin
   AForward := FPool.Acquire;
   AForward.SharePayload(APacket);
   AForward.Endpoint := ARelay;
+  AForward.LocalSocketId := AData.LocalSocketId;
   if AContext.RealtimeDatagram then
     AForward.Context := AContext;
   SendOutPin.Send(AForward);

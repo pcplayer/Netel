@@ -15,7 +15,7 @@ type
     Id, Caption, SortCaption, Subtitle, TimeText, AvatarId: string;
     AvatarContent: string;
     LastIncomingSequence: Int64;
-    HasAvatar, IsFriend, PeerAuthenticated, Pinned: Boolean;
+    HasAvatar, IsFriend, PeerAuthenticated, Pinned, IsAccountChat: Boolean;
   end;
 
   TSidebarPinData = class(TCommData)

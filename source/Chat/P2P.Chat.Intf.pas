@@ -10,11 +10,18 @@ type
     Id: string;
     Title: string;
     Owner: string;
+    OtherAccountId, DeliveryText: string;
+    UnreadCount: Integer;
+    FriendRevision: Int64;
     IsGroup: Boolean;
+    IsAccount: Boolean;
+    CanManageAccountGroup: Boolean;
+    CanLeaveAccountGroup: Boolean;
     Closed: Boolean;
     Pinned, Hidden: Boolean;
     Revision: Integer;
     Members: TArray<string>;
+    AccountMemberNames: TArray<string>;
     MemberHistory: TArray<string>;
     Recipients: TArray<string>;
     LastMessage: TChatMessage;
