@@ -30,6 +30,7 @@ type
     BeforeConnection, ViaRelay: Boolean;
     RealtimeDatagram: Boolean; // 仅限本地发送路径，不进入线格式。
     RelaySource, RelayServer: TPeerEndpoint;
+    RelayRouteId: UInt64; // 本机的回程绑定编号，不写入 UDP 报文。
     LocalEpoch, RemoteEpoch: UInt64;
     SendTicket: ICommSendTicket;
   end;

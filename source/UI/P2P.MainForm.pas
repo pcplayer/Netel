@@ -622,6 +622,10 @@ begin
           AText := AText + '（未打洞）';
       AText := AText + ' · ' + SecurityCaption(ALink.Security, ALink.PeerAuthenticated);
     end
+    else if pcsRelayHandshake in ALink.Stages then
+      AText := AText + '  · 正在建立转发连接'
+    else if pcsRetry in ALink.Stages then
+      AText := AText + Format('  · 离线 · %d 秒后重试', [ALink.RetrySeconds])
     else if pcsHandshake in ALink.Stages then
       AText := AText + '  · 等待连接握手确认'
     else if ALink.Kind = plDetecting then

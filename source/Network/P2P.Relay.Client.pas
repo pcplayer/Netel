@@ -10,6 +10,7 @@ type
   private type
     TRoute = record
       Header: TRelayHeader;
+      Id: UInt64;
       Server, Direct: TPeerEndpoint;
     end;
   private
@@ -18,11 +19,12 @@ type
     FRelay, FConfiguredRelay, FStaticPeer: TPeerEndpoint;
     FStaticHeader: TRelayHeader;
     FRoutes: TDictionary<string, TRoute>;
+    FNextRouteId: UInt64;
     FDirectPeers: TDictionary<string, Boolean>;
     FPermitted: TDictionary<string, Boolean>;
     function FindRoute(const APeer: TPeerEndpoint; out ARoute: TRoute): Boolean;
     function AcceptRelay(const AServer, APeer: TPeerEndpoint): Boolean;
-    procedure RememberRoute(const APeer: TPeerEndpoint; const AHeader: TRelayHeader; const ARelay: TPeerEndpoint);
+    function RememberRoute(const APeer: TPeerEndpoint; const AHeader: TRelayHeader; const ARelay: TPeerEndpoint): UInt64;
   public
     SendOutPin: ICommSender;
     ReceiveOutPin: ICommReceiver;
@@ -33,9 +35,14 @@ type
     procedure SetRelayEndpoint(const ARelay: TPeerEndpoint);
     procedure SetRoute(const ASource, APeer: TPeerEndpoint); overload;
     procedure SetRoute(const AServer, ASource, APeer: TPeerEndpoint); overload;
+    function BindRoute(const AServer, ASource, APeer: TPeerEndpoint; AExpected: UInt64): UInt64;
     procedure SetPermittedRelays(const AServers: TArray<TPeerEndpoint>);
-    function SwitchToDirect(const APeer, AVerified: TPeerEndpoint): Boolean;
-    function RestoreRelay(const APeer: TPeerEndpoint): Boolean;
+    function SwitchToDirect(const APeer, AVerified: TPeerEndpoint;
+      ARouteId: UInt64): Boolean;
+    function RestoreRelay(const APeer: TPeerEndpoint; ARouteId: UInt64): Boolean;
+    function RouteId(const APeer: TPeerEndpoint): UInt64;
+    function ReleaseRoute(const APeer: TPeerEndpoint; ARouteId: UInt64): Boolean;
+    procedure ForgetDirect(const APeer: TPeerEndpoint);
     function RemoveRoute(const APeer: TPeerEndpoint): Boolean;
     procedure SelectDirectPeer(const APeer: TPeerEndpoint);
     function HasRoute(const APeer: TPeerEndpoint): Boolean;
@@ -123,7 +130,7 @@ end;
 
 {作用：登记对端路由。使用位置：初始化或收到中继转来的握手时。
  实现方法：以对端端点保存头的值副本，使用与发送查找相同的锁。写入时间：2026-11-28 12:00。}
-procedure TRelayClient.RememberRoute(const APeer: TPeerEndpoint; const AHeader: TRelayHeader; const ARelay: TPeerEndpoint);
+function TRelayClient.RememberRoute(const APeer: TPeerEndpoint; const AHeader: TRelayHeader; const ARelay: TPeerEndpoint): UInt64;
 var
   AKey: string;
   ARoute: TRoute;
@@ -132,16 +139,17 @@ begin
   TMonitor.Enter(FRoutes);
   try
     if FDirectPeers.ContainsKey(AKey) then
-      Exit;
-    if FRoutes.TryGetValue(AKey, ARoute) and SameRelayEndpoint(ARoute.Server, ARelay) then
-      ARoute.Header := AHeader
-    else
-    begin
-      ARoute := Default(TRoute);
-      ARoute.Header := AHeader;
-      ARoute.Server := ARelay;
-    end;
+      Exit(0);
+    if FRoutes.TryGetValue(AKey, ARoute) and SameRelayEndpoint(ARoute.Server, ARelay) and
+      CompareMem(@ARoute.Header, @AHeader, SizeOf(AHeader)) then
+      Exit(ARoute.Id);
+    ARoute := Default(TRoute);
+    Inc(FNextRouteId);
+    ARoute.Id := FNextRouteId;
+    ARoute.Header := AHeader;
+    ARoute.Server := ARelay;
     FRoutes.AddOrSetValue(AKey, ARoute);
+    Result := ARoute.Id;
   finally
     TMonitor.Exit(FRoutes);
   end;
@@ -188,6 +196,36 @@ end;
 procedure TRelayClient.SetRoute(const AServer, ASource, APeer: TPeerEndpoint);
 begin
   RememberRoute(APeer, RelayHeader(ASource, APeer), AServer);
+end;
+
+{作用：有条件登记本次转发。使用位置：Worker 从普通直连进入转发。
+ 实现方法：同一把路由锁内检查原编号和静态路由，交还本次实际取得的编号。
+ 写入时间：2026-12-31 20:50。}
+function TRelayClient.BindRoute(const AServer, ASource, APeer: TPeerEndpoint;
+  AExpected: UInt64): UInt64;
+var
+  ARoute: TRoute;
+  AHeader: TRelayHeader;
+begin
+  Result := 0;
+  AHeader := RelayHeader(ASource, APeer);
+  TMonitor.Enter(FRoutes);
+  try
+    if FindRoute(APeer, ARoute) then
+    begin
+      if (ARoute.Id <> AExpected) or (ARoute.Direct.Port <> 0) then
+        Exit;
+      if SameRelayEndpoint(APeer, FStaticPeer) and
+        (not SameRelayEndpoint(ARoute.Server, AServer) or
+        not CompareMem(@ARoute.Header, @AHeader, SizeOf(AHeader))) then
+        Exit;
+    end
+    else if AExpected <> 0 then
+      Exit;
+    Result := RememberRoute(APeer, AHeader, AServer);
+  finally
+    TMonitor.Exit(FRoutes);
+  end;
 end;
 
 {作用：允许已验证的目录节点转发报文。使用位置：通讯线程维护超级节点连接。
@@ -247,7 +285,8 @@ end;
 
 {作用：切换同一逻辑连接的出口。使用位置：有效直连打洞结果。
  实现方法：更新实际 UDP 目标，保留原转发参数用于恢复。写入时间：2026-12-12 16:50。}
-function TRelayClient.SwitchToDirect(const APeer, AVerified: TPeerEndpoint): Boolean;
+function TRelayClient.SwitchToDirect(const APeer, AVerified: TPeerEndpoint;
+  ARouteId: UInt64): Boolean;
 var
   AKey: string;
   ARoute: TRoute;
@@ -255,7 +294,7 @@ begin
   AKey := APeer.IP + ':' + IntToStr(APeer.Port);
   TMonitor.Enter(FRoutes);
   try
-    Result := FRoutes.TryGetValue(AKey, ARoute);
+    Result := (ARouteId <> 0) and FRoutes.TryGetValue(AKey, ARoute) and (ARoute.Id = ARouteId);
     if Result then
     begin
       ARoute.Direct := AVerified;
@@ -268,12 +307,55 @@ end;
 
 {作用：恢复原中继。使用位置：直连路由退化后的检查。
  实现方法：清除直发覆盖地址并使用保留的中继。写入时间：2026-12-12 16:50。}
-function TRelayClient.RestoreRelay(const APeer: TPeerEndpoint): Boolean;
+function TRelayClient.RestoreRelay(const APeer: TPeerEndpoint; ARouteId: UInt64): Boolean;
 var
   ARoute: TRoute;
 begin
   Result := FindRoute(APeer, ARoute) and (ARoute.Direct.Port <> 0) and
-    SwitchToDirect(APeer, Default(TPeerEndpoint));
+    SwitchToDirect(APeer, Default(TPeerEndpoint), ARouteId);
+end;
+
+{作用：取得当前转发绑定编号。使用位置：握手和原地升级。
+ 实现方法：在路由锁内取得快照。写入时间：2026-12-31 20:06。}
+function TRelayClient.RouteId(const APeer: TPeerEndpoint): UInt64;
+var
+  ARoute: TRoute;
+begin
+  if FindRoute(APeer, ARoute) then
+    Exit(ARoute.Id);
+  Result := 0;
+end;
+
+{作用：仅回收握手实际使用的映射。使用位置：通讯线程结算尝试。
+ 实现方法：比较绑定编号，保留新回程及显式路由。写入时间：2026-12-31 20:06。}
+function TRelayClient.ReleaseRoute(const APeer: TPeerEndpoint; ARouteId: UInt64): Boolean;
+var
+  AKey: string;
+  ARoute: TRoute;
+begin
+  AKey := APeer.IP + ':' + IntToStr(APeer.Port);
+  TMonitor.Enter(FRoutes);
+  try
+    Result := (ARouteId <> 0) and FRoutes.TryGetValue(AKey, ARoute) and
+      (ARoute.Id = ARouteId) and not (SameRelayEndpoint(APeer, FStaticPeer) and
+      SameRelayEndpoint(ARoute.Server, FConfiguredRelay));
+    if Result then
+      FRoutes.Remove(AKey);
+  finally
+    TMonitor.Exit(FRoutes);
+  end;
+end;
+
+{作用：清除失效直连标记。使用位置：主路径确认丢失。
+ 实现方法：只释放直连准入限制，保留刚到达的回程。写入时间：2026-12-31 20:06。}
+procedure TRelayClient.ForgetDirect(const APeer: TPeerEndpoint);
+begin
+  TMonitor.Enter(FRoutes);
+  try
+    FDirectPeers.Remove(APeer.IP + ':' + IntToStr(APeer.Port));
+  finally
+    TMonitor.Exit(FRoutes);
+  end;
 end;
 
 {作用：清除对应端点的转发路由。使用位置：通讯所有者回收连接。
@@ -414,13 +496,14 @@ begin
     if not AData.Consume(SizeOf(AHeader)) then
       Exit;
     AData.BorrowPayload(ABytes, AOffset, ACount);
+    AContext := AData.Context;
+    AContext.RelayRouteId := 0;
     if (ACount >= SizeOf(TConnectionHeader) + SizeOf(THandshakeHeader)) and
       (ABytes[AOffset] = ProtocolVersion) and (ABytes[AOffset + 1] = HelloPacket) and
       (ASource.Port <> 0) and (ALocal.Port <> 0) and
       not SameRelayEndpoint(ASource, ARelay) then
-      RememberRoute(ASource, RelayHeader(ALocal, ASource), ARelay);
+      AContext.RelayRouteId := RememberRoute(ASource, RelayHeader(ALocal, ASource), ARelay);
     AData.Endpoint := ASource;
-    AContext := AData.Context;
     AContext.ViaRelay := True;
     AContext.RelaySource := ALocal;
     AContext.RelayServer := ARelay;

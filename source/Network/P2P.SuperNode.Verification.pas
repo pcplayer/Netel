@@ -4,7 +4,7 @@ interface
 
 uses
   System.Classes, System.SysUtils, System.SyncObjs, System.Generics.Collections,
-  P2P.Comm.Intf, P2P.SuperNode.Intf, P2P.SuperNode.Protocol;
+  P2P.Comm.Intf, P2P.SuperNode.Intf, P2P.SuperNode.Protocol, P2P.PeerDiscovery.Intf;
 
 type
   TSuperNodePeer = record
@@ -119,6 +119,7 @@ type
     FTrace: TSuperNodeTrace;
     FSign: TSuperNodeSign;
     FVerify: TSuperNodeVerify;
+    FCheckPeer: TDirectoryPeerCheck;
     function HandleRequest(const ACaller: string; AProof: UInt64;
       const ARequest: TSuperNodeRequest): TSuperNodeResponse;
     function TryApply(const APeer: TSuperNodePeer; AAvailable: Boolean): Boolean;
@@ -131,7 +132,7 @@ type
       AReadPeer: TSuperNodePeerReader; AReadPeers: TSuperNodePeerList;
       AMatchesRpc: TSuperNodeRpcProof; AExchange: TSuperNodeExchange; ASend: TSuperNodeSend;
       AApply: TSuperNodeApply; AUncontacted: TSuperNodeUncontacted; ATrace: TSuperNodeTrace;
-      ASign: TSuperNodeSign; AVerify: TSuperNodeVerify);
+      ASign: TSuperNodeSign; AVerify: TSuperNodeVerify; ACheckPeer: TDirectoryPeerCheck = nil);
     destructor Destroy; override;
     function CreateService(const APeer: string; AProof: UInt64): IInterface;
     procedure Receive(const AProbe: TSuperNodeProbe; const ASource, AObserver,
@@ -292,6 +293,13 @@ begin
   AJob := TJob.Create(FPeer, FProof, ARequest);
   if FOwner.FJobs.PushItem(AJob) = wrSignaled then
     Result := AJob.WaitForResult;
+  // 自动转发同样要即时核实映射。只在 RPC 线程等待，通讯 Worker 已交回资格检查结果。
+  if Result.Accepted and (ARequest.Operation = SUPER_NODE_ROUTE) and Assigned(FOwner.FCheckPeer) then
+    if (Result.TargetBootId = '') or
+      not SameText(FOwner.FCheckPeer(ARequest.CandidateId, Result.First.Address.IP,
+        Result.First.Address.Port, True), Result.TargetBootId) or
+      (FOwner.FCheckPeer(FPeer, Result.Observer.IP, Result.Observer.Port, False) = '') then
+      Result := Default(TSuperNodeResponse);
 end;
 
 {作用：创建一个公网验证轮次。使用位置：通讯所有者选择两个协作者后。
@@ -431,7 +439,7 @@ constructor TSuperNodeVerification.Create(const ALocalId: string;
   AReadPeers: TSuperNodePeerList; AMatchesRpc: TSuperNodeRpcProof;
   AExchange: TSuperNodeExchange; ASend: TSuperNodeSend; AApply: TSuperNodeApply;
   AUncontacted: TSuperNodeUncontacted; ATrace: TSuperNodeTrace; ASign: TSuperNodeSign;
-  AVerify: TSuperNodeVerify);
+  AVerify: TSuperNodeVerify; ACheckPeer: TDirectoryPeerCheck);
 begin
   inherited Create;
   FLocalId := ALocalId;
@@ -447,6 +455,7 @@ begin
   FTrace := ATrace;
   FSign := ASign;
   FVerify := AVerify;
+  FCheckPeer := ACheckPeer;
   FJobs := TThreadedQueue<IJob>.Create(RPC_QUEUE_LIMIT, 0, 0);
   FInbound := TDictionary<TGUID, TInboundRound>.Create;
   FWitness := TDictionary<TGUID, TInboundRound>.Create;

@@ -57,15 +57,17 @@ type
     FDirectory: TWanPeerEndpoints;
     FRelayEnabled: Boolean;
     FObservations: TPeerDiscoveryDirectory;
+    FCheckPeer: TDirectoryPeerCheck;
   public
     class function BuildDirectory(const APeers: TArray<TStoredPeer>;
       const ALocalId: TGUID): TWanPeerEndpoints; static;
     constructor Create(const ADirectory: TWanPeerEndpoints; ARelayEnabled: Boolean = False;
-      AObservations: TPeerDiscoveryDirectory = nil);
+      AObservations: TPeerDiscoveryDirectory = nil; ACheckPeer: TDirectoryPeerCheck = nil);
     function SupportsRelay: Boolean;
     function RecentPeer(const APeerId: string): TWanPeerObservation;
     function PeerList(AOffset: Integer): TWanPeerEndpoints;
     function FindPeer(const APeerId: string): TWanPeerEndpoints;
+    function ResolvePeer(const APeerId, ASourceId: string): TWanPeerRoute;
   end;
 
 implementation
@@ -272,12 +274,13 @@ end;
  实现方法：持有由宿主发布的只读目录引用。
  写入时间：2026-11-25 16:00。}
 constructor TPeerDiscoveryService.Create(const ADirectory: TWanPeerEndpoints;
-  ARelayEnabled: Boolean; AObservations: TPeerDiscoveryDirectory);
+  ARelayEnabled: Boolean; AObservations: TPeerDiscoveryDirectory; ACheckPeer: TDirectoryPeerCheck);
 begin
   inherited Create;
   FDirectory := ADirectory;
   FRelayEnabled := ARelayEnabled;
   FObservations := AObservations;
+  FCheckPeer := ACheckPeer;
 end;
 
 {作用：声明节点提供的转发能力。使用位置：发现端口验证 RPC。
@@ -295,6 +298,29 @@ begin
   Result := Default(TWanPeerObservation);
   if Assigned(FObservations) then
     Result := FObservations.RecentPeer(APeerId);
+end;
+
+{作用：取得当前可用的双方映射。使用位置：自动按 GUID 寻址的目录 RPC。
+ 实现方法：仅对本目录所知端点复核。无即时直收应答时只返回直连候选。
+ 写入时间：2026-12-31 16:30。}
+function TPeerDiscoveryService.ResolvePeer(const APeerId, ASourceId: string): TWanPeerRoute;
+var
+  AEntries: TWanPeerEndpoints;
+begin
+  Result := Default(TWanPeerRoute);
+  AEntries := FindPeer(APeerId);
+  if Length(AEntries) <> 1 then
+    Exit;
+  Result.Target := AEntries[0];
+  if not Assigned(FCheckPeer) or (Result.Target.Port < 1) or (Result.Target.Port > High(Word)) then
+    Exit;
+  Result.TargetBootId := FCheckPeer(Result.Target.PeerId, Result.Target.IP, Result.Target.Port, True);
+  if (Result.TargetBootId = '') or not FRelayEnabled or SameText(APeerId, ASourceId) then
+    Exit;
+  AEntries := FindPeer(ASourceId);
+  if (Length(AEntries) = 1) and (AEntries[0].Port >= 1) and (AEntries[0].Port <= High(Word)) and
+    (FCheckPeer(AEntries[0].PeerId, AEntries[0].IP, AEntries[0].Port, False) <> '') then
+    Result.Source := AEntries[0];
 end;
 
 {作用：读取一页广域网端点。

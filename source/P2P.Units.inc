@@ -71,5 +71,6 @@
   P2P.FileIo in 'FileTransfer\P2P.FileIo.pas',
   P2P.FileTransfers in 'FileTransfer\P2P.FileTransfers.pas',
   P2P.Discovery in 'P2P.Discovery.pas',
+  P2P.PeerConnect in 'P2P.PeerConnect.pas',
   P2P.Stack in 'P2P.Stack.pas',
   P2P.Application in 'P2P.Application.pas'

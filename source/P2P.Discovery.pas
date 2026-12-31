@@ -11,7 +11,7 @@ type
     Alternates: TArray<TPeerEndpoint>;
     PeerId: TGUID;
     Generation, Round, NextCheck, DirectUntil, VerificationUntil, VerifiedAt: UInt64;
-    Initial, LookupOnFailure: Boolean;
+    ServerGeneration, MappingUntil, RouteId: UInt64;
   end;
 
   TDiscoveryLookup = record
@@ -30,7 +30,7 @@ type
   TDiscoveryPathKind = (dpkMissing, dpkExpired, dpkConnecting, dpkReady);
   TDiscoveryPath = record
     Kind: TDiscoveryPathKind;
-    Generation, CheckDelay: UInt64;
+    Generation, CheckDelay, RouteId: UInt64;
     VerifiedSource: Boolean;
   end;
 
@@ -62,7 +62,6 @@ type
     FOnVerified: TDiscoveryPathVerified;
     FOnExpired: TDiscoveryPathExpired;
     FOnRelayRefresh: TDiscoveryRelayRefresh;
-    FOnInitialResult: TDiscoveryRelayRefresh;
     function PreferredEndpoint(const APeerId: TGUID; ANow: UInt64): TPeerEndpoint;
     procedure PublishVerified(var ARequest: TPunchRequest; const APath: TDiscoveryPath;
       ANow: UInt64);
@@ -77,7 +76,6 @@ type
     destructor Destroy; override;
     procedure BeginRelayCheck(const ARequest: TPunchRequest; ANow: UInt64;
       AImmediate: Boolean = True);
-    procedure BeginInitialCheck(const ARequest: TPunchRequest; ANow: UInt64);
     procedure CancelPeer(const APeerId: TGUID);
     procedure OfferObservedEndpoint(const APeerId: TGUID; const AEndpoint: TPeerEndpoint;
       ANow, AValidFor: UInt64);
@@ -88,7 +86,6 @@ type
       AAgeMs: Integer): TArray<TPeerEndpoint>;
     property HolePunch: THolePunch read FPunch;
     property OnRelayRefresh: TDiscoveryRelayRefresh write FOnRelayRefresh;
-    property OnInitialResult: TDiscoveryRelayRefresh write FOnInitialResult;
   end;
 
 implementation
@@ -192,24 +189,6 @@ begin
   inherited Destroy;
 end;
 
-{作用：在首次转发前验证打洞路径。使用位置：公网握手超时后。
- 实现方法：沿用非 Stable 握手流程，将结果交给栈安排直发或转发。
- 写入时间：2026-12-18 22:49。}
-procedure TPeerDiscovery.BeginInitialCheck(const ARequest: TPunchRequest; ANow: UInt64);
-var
-  ACheck: TPunchRequest;
-begin
-  if FChecks.ContainsKey(ARequest.PeerId) then
-    Exit;
-  ACheck := ARequest;
-  ACheck.Initial := True;
-  if FPunch.StartFlow(ACheck.PeerId, ACheck.Server, ACheck.Source, ACheck.Candidate,
-    Default(TPeerEndpoint), ACheck.Alternates, ANow, 0, PreferredEndpoint(ACheck.PeerId, ANow)) then
-    FChecks.Add(ACheck.PeerId, ACheck)
-  else if Assigned(FOnInitialResult) then
-    FOnInitialResult(ACheck);
-end;
-
 {作用：结束指定 Peer 的寻址探测。使用位置：已验证直连成为主路径。
  实现方法：移除该目标续跑状态和事务。写入时间：2026-12-18 22:49。}
 procedure TPeerDiscovery.CancelPeer(const APeerId: TGUID);
@@ -219,7 +198,7 @@ begin
   FHints.Remove(APeerId);
 end;
 
-{作用：在中继建连期间启动独立打洞。使用位置：直接握手超时后。
+{作用：在中继就绪后启动独立打洞。使用位置：提交转发路径后。
  实现方法：按目标 GUID 保存本轮地址，由非 Stable Session 0 发探测。
  写入时间：2026-12-13 00:20。}
 procedure TPeerDiscovery.BeginRelayCheck(const ARequest: TPunchRequest; ANow: UInt64;
@@ -228,7 +207,8 @@ var
   ACheck: TPunchRequest;
 begin
   if FChecks.TryGetValue(ARequest.PeerId, ACheck) and
-    SameEndpoint(ACheck.Server, ARequest.Server) and SameEndpoint(ACheck.Candidate, ARequest.Candidate) and
+    (ACheck.RouteId = ARequest.RouteId) and SameEndpoint(ACheck.Server, ARequest.Server) and
+    SameEndpoint(ACheck.Candidate, ARequest.Candidate) and
     ((ARequest.Generation = 0) or (ACheck.Generation = ARequest.Generation) or
      (ACheck.Generation = 0)) then
   begin
@@ -311,14 +291,14 @@ begin
   for APeerId in FChecks.Keys.ToArray do
   begin
     ARequest := FChecks[APeerId];
-    if ARequest.Initial then
-      Continue;
     APath := FReadPath(ARequest);
     if (APath.Kind = dpkMissing) and (ANow < ARequest.NextCheck) then
       Continue;
     if (APath.Kind in [dpkMissing, dpkExpired]) or
       ((ARequest.Generation <> 0) and (ARequest.Generation <> APath.Generation)) then
     begin
+      if (APath.Kind = dpkExpired) and (ARequest.DirectUntil <> 0) then
+        FOnExpired(ARequest);
       FChecks.Remove(APeerId);
       Continue;
     end;
@@ -364,6 +344,7 @@ begin
     not FOnVerified(ARequest, APath.Generation) then
     Exit;
   ARequest.Generation := APath.Generation;
+  ARequest.RouteId := APath.RouteId;
   ARequest.VerifiedAt := ANow;
   FHints.Remove(ARequest.PeerId);
   FPunch.CancelPeer(ARequest.PeerId, True);
@@ -381,16 +362,6 @@ var
   APath: TDiscoveryPath;
   ANow: UInt64;
 begin
-  if FChecks.TryGetValue(APeerId, ARequest) and ARequest.Initial and
-    SameEndpoint(ARequest.Server, AServer) and SameEndpoint(ARequest.Candidate, ACandidate) and
-    (AGeneration = 0) then
-  begin
-    FChecks.Remove(APeerId);
-    ARequest.Verified := AVerified;
-    if Assigned(FOnInitialResult) then
-      FOnInitialResult(ARequest);
-    Exit;
-  end;
   if AVerified.Port = 0 then
   begin
     if Assigned(FOnRelayRefresh) and FChecks.TryGetValue(APeerId, ARequest) and
@@ -418,11 +389,6 @@ begin
   if AGeneration <> 0 then
     ARequest.Generation := AGeneration;
   APath := FReadPath(ARequest);
-  if (APath.Kind = dpkMissing) and (AGeneration = 0) and Assigned(FOnInitialResult) then
-  begin
-    FOnInitialResult(ARequest);
-    Exit;
-  end;
   if APath.Kind in [dpkMissing, dpkExpired] then
     Exit;
   ANow := GetTickCount64;

@@ -4,7 +4,7 @@ interface
 
 uses
   System.Classes, System.SysUtils, System.SyncObjs, System.Generics.Collections,
-  P2P.Discovery, P2P.Chat.Intf, P2P.Stable.Intf, P2P.Stack, P2P.Connection.Intf, P2P.Comm.Intf,
+  P2P.Discovery, P2P.Chat.Intf, P2P.Stable.Intf, P2P.PeerConnect, P2P.Stack, P2P.Connection.Intf, P2P.Comm.Intf,
   P2P.Session.Intf, P2P.SessionManager, P2P.ChatService, P2P.StableTransport, P2P.FileTransfers.Intf, P2P.FileTransfers,
   P2P.StableAnomalies, P2P.Settings, P2P.FirebirdStore, P2P.Storage.Intf, P2P.Rpc.Channel,
   P2P.StableConnection.Intf, P2P.PeerDiscovery.Service, P2P.SharedFiles.Intf,
@@ -27,12 +27,14 @@ type
 
   TPeerLinkKind = (plOffline, plLanDirect, plWanDirect, plRelayed, plDetecting);
   TPeerConnectionStage = (pcsLanBroadcast, pcsLanProbe, pcsWanProbe, pcsDirectoryWait,
-    pcsDirectoryRead, pcsLanDirectoryRead, pcsPunchStart, pcsPunchInvite, pcsHandshake);
+    pcsDirectoryRead, pcsLanDirectoryRead, pcsPunchStart, pcsPunchInvite, pcsHandshake,
+    pcsRelayHandshake, pcsRetry);
   TPeerConnectionStages = set of TPeerConnectionStage;
   TPeerProbeDeadlines = array[TPeerEndpointScope] of UInt64;
   TPeerLink = record
     Kind: TPeerLinkKind;
     Stages: TPeerConnectionStages;
+    RetrySeconds: Integer;
     HolePunched: Boolean;
     Security: TPeerSecurityMode;
     HandshakeFailure: TSecureHandshakeFailure;
@@ -103,14 +105,16 @@ type
     FQueryRows: TArray<TStoredPeer>;
     FQueryError: string;
     FQueryDone: TPeerRowsReady;
-    FQueryActive, FQueryRecovery: Boolean;
+    FQueryActive: Boolean;
     FSuperNodeIdentification: TSuperNodeIdentified;
     FSuperNodeEndpoint: TPeerEndpoint;
     FSuperNodeDeadline: UInt64;
     FSuperNodeVerification: TSuperNodeVerification;
     FStartupPeers: TArray<TStoredPeer>;
     FCachedWanPunches: TQueue<TPunchRequest>;
-    FWanRecoveries: TDictionary<TGUID, TPunchRequest>;
+    FRecoveryQueue, FDirectoryQueue: TQueue<TDirectoryTicket>;
+    FQueryTicket: TDirectoryTicket;
+    FRecoveryBurst: Integer;
     FQueryCachedWan, FQueryPreferredRelay: TPeerEndpoint;
     FNextFriendLookup: UInt64;
     FOfflineLookupPeers: TArray<TStoredPeer>;
@@ -144,6 +148,7 @@ type
     FManualRelayPeers: TArray<TStoredPeer>;
     FNextRelayPermitAt: UInt64;
     FQueryDirectories: TArray<TStoredPeer>;
+    FReadyDirectories: TArray<UInt64>;
     FQueryLookup: TDiscoveryLookup;
     FQuerySourceIsLan, FQueryHasCandidate: Boolean;
     FQueryAutoSuperNode: Boolean;
@@ -193,7 +198,8 @@ type
 {$ENDIF}
     procedure TrackPeerProbe(const APeerId: TGUID; AScope: TPeerEndpointScope);
     function PeerProbeStages(const APeerId: string; ANow: UInt64): TPeerConnectionStages;
-    procedure QueueCachedWanPunch(const APeerId: TGUID; const AEndpoint: TPeerEndpoint);
+    procedure EnqueueDirectory(const ATicket: TDirectoryTicket);
+    procedure EndDirectory(AExhausted: Boolean);
     procedure QueueRelayPunchRefresh(const ARequest: TPunchRequest);
     procedure PumpCachedWanPunch;
     function ResolveSubject(const APeer: string; AProof: UInt64): TAccessSubject;
@@ -216,6 +222,7 @@ type
     procedure RenewPeerObservation(const AStatus: TStableConnectionStatus);
     function IsCurrentObservation(const AStatus: TStableConnectionStatus): Boolean;
     procedure RefreshPeerList;
+    function CheckDirectoryPeer(const APeerId, AIP: string; APort: Word; AProbe: Boolean): string;
     procedure InstallPeerListService(const APeers: TArray<TStoredPeer>;
       AEnableClient, AEnableProfile: Boolean);
     function CreateProfileService(const APeerId: string; ARpcProof: UInt64): IInterface;
@@ -388,7 +395,6 @@ const
   PEER_LIST_CONNECT_TIMEOUT_MS = 12000;
   AUTOMATIC_DIRECTORY_RPC_TIMEOUT_MS = 3000;
   AUTOMATIC_DIRECTORY_ROUND_MS = 30000;
-  AUTOMATIC_ROUTE_CHECK_MS = 6500;
   RELAY_PERMIT_INTERVAL_MS = 1000;
   LAN_DIRECTORY_SNAPSHOT_MS = 1000;
   RELAY_OBSERVATION_INTERVAL_MS = 5000;
@@ -643,8 +649,9 @@ begin
     end;
   FStack := TP2PStack.Create(FLocalSettings, AId, AMonotonic, FPeers);
   FCachedWanPunches := TQueue<TPunchRequest>.Create;
-  FWanRecoveries := TDictionary<TGUID, TPunchRequest>.Create;
-  FStack.OnCachedWanTimeout := QueueCachedWanPunch;
+  FRecoveryQueue := TQueue<TDirectoryTicket>.Create;
+  FDirectoryQueue := TQueue<TDirectoryTicket>.Create;
+  FStack.OnDirectoryNeeded := EnqueueDirectory;
   FStack.OnWanRecovery := QueueWanRecovery;
   FStack.OnRelayRefresh := QueueRelayPunchRefresh;
   FStack.OnLanDiscoveryStarted := StartLanDiscoveryWindow;
@@ -856,7 +863,8 @@ begin
     FSuperNodeVerification := TSuperNodeVerification.Create(AId, AEnablePeerListClient,
       Settings.RelayServerEnabled, SuperNodePeer, SuperNodePeers, FSessionNode.MatchesRpcProof,
       ExchangeSuperNode, FSessionNode.SendConnectionCommand, ApplyAutoSuperNode,
-      FStack.UdpNode.CanConfirmUncontacted, LogConnection, SignSuperNode, VerifySuperNode);
+      FStack.UdpNode.CanConfirmUncontacted, LogConnection, SignSuperNode, VerifySuperNode,
+      CheckDirectoryPeer);
   end;
   if AEnableProfile then
   begin
@@ -892,7 +900,7 @@ begin
     begin
       LogConnection(Format('wan.cached_candidate peer=%s endpoint=%s:%d',
         [GUIDToString(APeer.Id), APeer.Wan.IP, APeer.Wan.Port]));
-      FStack.TrackCachedWan(APeer.Id, APeer.Wan, APeer.IsFriend and Assigned(FPeerListRpc), True);
+      FStack.TrackCachedWan(APeer.Id, APeer.Wan, AEnablePeerListClient and Assigned(FPeerListRpc), True);
       TrackPeerProbe(APeer.Id, pesWan);
     end;
   end;
@@ -1002,7 +1010,7 @@ begin
       function: IInterface
       begin
         Result := TPeerDiscoveryService.Create(FPeerDirectory.Snapshot, FStartupRelayEnabled,
-          FPeerDirectory);
+          FPeerDirectory, CheckDirectoryPeer);
       end;
   end;
   if not AEnableClient and not Assigned(ADiscoveryFactory) and
@@ -2455,6 +2463,7 @@ var
   ADeadline, ANow: UInt64;
   APeerId: TGUID;
   ADirectConfirmed, AHasConnection: Boolean;
+  AStage: TConnectStage;
   AStatus: TStableConnectionStatus;
 begin
   Result := Default(TPeerLink);
@@ -2506,6 +2515,28 @@ begin
   if ValidId(AContact.Id) then
   begin
     APeerId := StringToGUID(AContact.Id);
+    if not (Result.Kind in [plLanDirect, plWanDirect, plRelayed]) then
+    begin
+      AStage := FStack.ConnectStage(APeerId, ADeadline);
+      case AStage of
+        cpWaitSource, cpQuery:
+          if Result.Stages * [pcsDirectoryRead, pcsLanDirectoryRead] = [] then
+            Include(Result.Stages, pcsDirectoryWait);
+        cpWaitLan: Include(Result.Stages, pcsLanProbe);
+        cpWaitWan: Include(Result.Stages, pcsWanProbe);
+        cpWaitRelay: Result.Stages := [pcsRelayHandshake];
+        cpRetry:
+          begin
+            Result.Stages := [pcsRetry];
+            if ADeadline > ANow then
+              Result.RetrySeconds := (ADeadline - ANow + 999) div 1000;
+          end;
+      end;
+      if AStage in [cpWaitSource, cpQuery, cpWaitLan, cpWaitWan, cpWaitRelay] then
+        Result.Kind := plDetecting;
+    end;
+    if Result.Kind <> plRelayed then
+      Exit;
     case FStack.HolePunch.PeerActivity(APeerId, ANow) of
       hpaInitiating: Include(Result.Stages, pcsPunchStart);
       hpaInvited: Include(Result.Stages, pcsPunchInvite);
@@ -2532,7 +2563,8 @@ begin
   FQueryCachedWan := Default(TPeerEndpoint);
   FQueryPreferredRelay := Default(TPeerEndpoint);
   FQueryAutomatic := not Assigned(ADone) and (FQueryTarget <> '');
-  FQueryRecovery := False;
+  FQueryTicket := Default(TDirectoryTicket);
+  FQueryDiscoveryGeneration := 0;
   FQueryRelaySupported := False;
   FQueryRemoteBoot := '';
   FQueryRemoteAgeMs := 0;
@@ -2626,6 +2658,8 @@ var
   APage: TWanPeerEndpoints;
   AEntry: TWanPeerEndpoint;
   ALocal, ARemote: TWanPeerObservation;
+  ARoute: TWanPeerRoute;
+  AResolved: Boolean;
   ALocalEndpoint, ARemoteEndpoint: TPeerEndpoint;
   APeer: TStoredPeer;
   AOffset, ACount: Integer;
@@ -2640,21 +2674,48 @@ begin
   AClient := TP2PRpcClient.Create(ExchangePeerList);
   try
     AProxy := AClient.CreateProxy<IPeerDiscoveryService>;
+    AResolved := False;
+    if (FQueryTarget <> '') and (FQueryAutomatic or FQueryUsesDiscovery) then
+    begin
+      try
+        ARoute := AProxy.ResolvePeer(FQueryTarget, GUIDToString(FLocalId));
+        AResolved := True;
+      except
+        // 旧目录把未知方法统一映射为 RPC execution failed。超时等错误交给下一来源。
+        on AError: EInvalidOpException do
+          if (AError.Message <> 'RPC execution failed') and (AError.Message <> 'RPC method unavailable') then
+            raise;
+      end;
+    end;
     AOffset := 0;
     repeat
       if FQueryTarget = '' then
         APage := AProxy.PeerList(AOffset)
       else
       begin
-        APage := AProxy.FindPeer(FQueryTarget);
-        if (Length(APage) = 0) and ValidPeerListEndpoint(FQueryCachedWan) then
+        if AResolved then
         begin
-          AEntry := Default(TWanPeerEndpoint);
-          AEntry.PeerId := FQueryTarget;
-          AEntry.IP := FQueryCachedWan.IP;
-          AEntry.Port := FQueryCachedWan.Port;
-          APage := [AEntry];
-        end;
+          if ARoute.Target.Port = 0 then
+            raise EInvalidOpException.Create('超级节点没有该 Peer 的 WAN 端点');
+          APage := [ARoute.Target];
+          if ValidId(ARoute.TargetBootId) and not IsEqualGUID(StringToGUID(ARoute.TargetBootId), TGUID.Empty) then
+          begin
+            FQueryRemoteBoot := ARoute.TargetBootId;
+            if SameText(ARoute.Source.PeerId, GUIDToString(FLocalId)) and
+              (ARoute.Source.Port >= 1) and (ARoute.Source.Port <= High(Word)) then
+            begin
+              ALocalEndpoint.IP := ARoute.Source.IP;
+              ALocalEndpoint.Port := ARoute.Source.Port;
+              if ValidPeerListEndpoint(ALocalEndpoint) then
+              begin
+                FQueryLocalWan := ALocalEndpoint;
+                FQueryRelaySupported := True;
+              end;
+            end;
+          end;
+        end
+        else
+          APage := AProxy.FindPeer(FQueryTarget);
         if Length(APage) = 0 then
           raise EInvalidOpException.Create('超级节点没有该 Peer 的 WAN 端点');
         if (Length(APage) <> 1) or not SameText(APage[0].PeerId, FQueryTarget) then
@@ -2678,7 +2739,7 @@ begin
         Inc(AOffset);
       end;
     until ACount < PEER_LIST_PAGE_SIZE;
-    if (FQueryTarget <> '') and (FQueryAutomatic or FQueryUsesDiscovery) then
+    if not AResolved and (FQueryTarget <> '') and (FQueryAutomatic or FQueryUsesDiscovery) then
     begin
       try
         FQueryRelaySupported := AProxy.SupportsRelay;
@@ -2738,7 +2799,7 @@ begin
 end;
 
 {作用：查询自动发现的转发节点当前所见的两端地址。使用位置：目录查询线程。
- 实现方法：只查已认证且同时在线的一对 Peer，再沿现有路径尝试直连、打洞与转发。
+ 实现方法：只查已认证且同时在线的一对 Peer，再沿现有路径尝试直连、转发与后台打洞。
  写入时间：2026-12-13 13:35。}
 function TP2PApplication.FetchAutoRelayCandidate: Boolean;
 var
@@ -3313,6 +3374,7 @@ begin
       if AAuthenticated then
         FDiscoveryTrustedPeer := FDiscoveryPeer;
       FStack.SetRelayEndpoint(FDiscoveryActual);
+      FStack.DirectoryAvailable;
       FStableNode.SetDiscoveryCandidates(TArray<TPeerEndpoint>.Create(FDiscoveryActual));
       SaveDiscoveryPort;
       LogConnection(Format('wan.directory_selected endpoint=%s:%d configured_port=%d peer=%s',
@@ -3364,18 +3426,16 @@ begin
 end;
 
 {作用：启动时经目录发现仍离线的已知 Peer。使用位置：通讯所有者空闲查询轮次。
- 实现方法：等待局域网发现超时和发现节点就绪，按 GUID 查询，无需缓存 WAN 端点。
+ 实现方法：已选定服务器时并行寻址，各 Peer 的 LAN 候选仍由选路策略保护。
  写入时间：2026-11-29 00:00。}
 procedure TP2PApplication.PumpStartupWanPeers;
 var
-  AEndpoint: TPeerEndpoint;
   APeer: TStoredPeer;
   AId: string;
 begin
   if (FStartupPeerIndex >= Length(FStartupPeers)) or
-    (FStartupWanAt = 0) or (GetTickCount64 < FStartupWanAt) then
+    (FStartupWanAt = 0) or ((FDiscoveryActual.Port = 0) and (GetTickCount64 < FStartupWanAt)) then
     Exit;
-  AEndpoint := FDiscoveryActual;
   if not HasAutomaticDirectory then
     Exit;
   while FStartupPeerIndex < Length(FStartupPeers) do
@@ -3387,78 +3447,100 @@ begin
     AId := GUIDToString(APeer.Id);
     if not NeedsDirectSearch(AId) then
       Continue;
-    BeginPeerListQuery(AId, AEndpoint, nil);
-    FStartupQuery := True;
+    FStack.RequestDirectory(APeer.Id);
     Exit;
   end;
   FStartupPeers := nil;
 end;
 
-{作用：登记已确认好友的缓存公网握手超时。
- 使用位置：通讯所有者接收 Stable 发送线程交回的超时通知。
- 实现方法：按值保存 GUID 和失败的端点，等目录查询槽空闲后优先处理。
- 写入时间：2026-12-14 03:08。}
-procedure TP2PApplication.QueueCachedWanPunch(const APeerId: TGUID; const AEndpoint: TPeerEndpoint);
-var
-  ARequest: TPunchRequest;
+{作用：接收自动查证请求。使用位置：Worker 推进目标状态机时。
+ 实现方法：恢复与普通票据分队，任务内负责去重和过期。写入时间：2026-12-31 20:21。}
+procedure TP2PApplication.EnqueueDirectory(const ATicket: TDirectoryTicket);
 begin
-  if FWanRecoveries.TryGetValue(APeerId, ARequest) and (ARequest.Round = FStack.SearchRound(APeerId)) then
-    Exit;
-  ARequest := Default(TPunchRequest);
-  ARequest.PeerId := APeerId;
-  ARequest.Candidate := AEndpoint;
-  QueueRelayPunchRefresh(ARequest);
+  if not HasAutomaticDirectory then
+    FStack.CompleteDirectory(ATicket, Default(TDiscoveryLookup), True)
+  else if ATicket.Recovery then
+    FRecoveryQueue.Enqueue(ATicket)
+  else
+    FDirectoryQueue.Enqueue(ATicket);
 end;
 
-{作用：登记已确认离线的 Peer 需要补查目录。使用位置：WAN 策略开始恢复时。
- 实现方法：按 GUID 和新轮次去重，保留本轮先试的缓存端点。写入时间：2026-12-19 16:09。}
+{作用：交还一次自动查询的执行槽。使用位置：目录线程结束、无来源或票据失效。
+ 实现方法：先解除占用，再把游标交还对应任务，过期结果由栈忽略。写入时间：2026-12-31 20:21。}
+procedure TP2PApplication.EndDirectory(AExhausted: Boolean);
+var
+  ATicket: TDirectoryTicket;
+begin
+  ATicket := FQueryTicket;
+  FQueryTicket := Default(TDirectoryTicket);
+  FQueryActive := False;
+  FStartupQuery := False;
+  FQueryRows := nil;
+  FQueryError := '';
+  if ATicket.Serial <> 0 then
+    FStack.CompleteDirectory(ATicket, FQueryLookup, AExhausted);
+end;
+
+{作用：记录主路径丢失。使用位置：WAN 策略开始恢复时。
+ 实现方法：恢复需求保存在本轮状态机，日志只记录触发点。写入时间：2026-12-31 20:21。}
 procedure TP2PApplication.QueueWanRecovery(const APeerId: TGUID; const AEndpoint: TPeerEndpoint);
-var
-  ARequest: TPunchRequest;
 begin
-  if not Assigned(FPeerListRpc) then
-    Exit;
-  ARequest := Default(TPunchRequest);
-  ARequest.PeerId := APeerId;
-  ARequest.Round := FStack.SearchRound(APeerId);
-  ARequest.Candidate := AEndpoint;
-  FWanRecoveries.AddOrSetValue(APeerId, ARequest);
-  LogConnection('wan.recovery_pending peer=' + GUIDToString(APeerId));
+  if Assigned(FPeerListRpc) then
+    LogConnection('wan.recovery_pending peer=' + GUIDToString(APeerId));
 end;
 
-{作用：优先查询刚离线且尚未恢复的 Peer。使用位置：WAN 策略每轮查询调度。
- 实现方法：缓存试完后复用单一查询槽，普通自动查询只在两次 RPC 之间让位。
- 写入时间：2026-12-19 16:09。}
+{作用：分配单个自动目录 RPC。使用位置：Worker 每轮调度。
+ 实现方法：最多连续处理三次恢复后给普通任务一次机会，旧票据不占次数。
+ 写入时间：2026-12-31 20:21。}
 procedure TP2PApplication.PumpWanRecovery;
 var
-  APeerId: TGUID;
+  ATicket: TDirectoryTicket;
+  ALookup: TDiscoveryLookup;
+  AFailed: TPeerEndpoint;
   AId: string;
-  ARequest: TPunchRequest;
 begin
-  if (FQueryActive and (not FQueryAutomatic or FQueryRecovery or Assigned(FQueryThread))) or
-    not HasAutomaticDirectory then
+  if FQueryActive then
     Exit;
-  for APeerId in FWanRecoveries.Keys.ToArray do
+  while (FRecoveryQueue.Count <> 0) or (FDirectoryQueue.Count <> 0) do
   begin
-    ARequest := FWanRecoveries[APeerId];
-    if ARequest.Round <> FStack.SearchRound(APeerId) then
+    if (FRecoveryQueue.Count <> 0) and ((FRecoveryBurst < 3) or (FDirectoryQueue.Count = 0)) then
+      ATicket := FRecoveryQueue.Dequeue
+    else
+      ATicket := FDirectoryQueue.Dequeue;
+    if not FStack.AcquireDirectory(ATicket, ALookup, AFailed) then
+      Continue;
+    AId := GUIDToString(ATicket.PeerId);
+    if IsEqualGUID(ATicket.PeerId, FLocalId) or SameText(AId, FDiscoveryPeer) or
+      not HasAutomaticDirectory or not NeedsDirectSearch(AId) then
     begin
-      FWanRecoveries.Remove(APeerId);
+      FStack.CompleteDirectory(ATicket, ALookup, True);
       Continue;
     end;
-    AId := GUIDToString(APeerId);
-    if not NeedsDirectSearch(AId) then
-      Continue;
-    if not (FQueryActive and (FQueryTarget = AId) and (FQuerySearchRound = ARequest.Round)) then
-    begin
-      FQueryActive := False;
-      FStartupQuery := False;
+    try
       BeginPeerListQuery(AId, FDiscoveryActual, nil);
+    except
+      on E: Exception do
+      begin
+        FQueryActive := False;
+        FStack.CompleteDirectory(ATicket, ALookup, True);
+        LogConnection('wan.query_failed peer=' + AId + ' error=' + E.Message);
+        Exit;
+      end;
     end;
-    FQueryRecovery := True;
-    FQueryCachedWan := ARequest.Candidate;
-    FWanRecoveries.Remove(APeerId);
-    LogConnection('wan.recovery_query peer=' + AId);
+    FQueryTicket := ATicket;
+    FQueryLookup := ALookup;
+    FQueryCachedWan := AFailed;
+    FStartupQuery := FStartupDetection.ContainsKey(AId);
+    if ATicket.Recovery then
+    begin
+      FRecoveryBurst := Min(3, FRecoveryBurst + 1);
+      LogConnection('wan.recovery_query peer=' + AId);
+    end
+    else
+      FRecoveryBurst := 0;
+    if AFailed.Port <> 0 then
+      LogConnection(Format('punch.cache_fallback peer=%s endpoint=%s:%d',
+        [AId, AFailed.IP, AFailed.Port]));
     Exit;
   end;
 end;
@@ -3473,7 +3555,7 @@ var
   AId: string;
 begin
   AId := GUIDToString(ARequest.PeerId);
-  if not Assigned(FPeerListRpc) or not FChatNode.IsProfilePeer(AId) or
+  if not Assigned(FPeerListRpc) or ((ARequest.Server.Port <> 0) and not FChatNode.IsProfilePeer(AId)) or
     not NeedsDirectSearch(AId, ARequest.Server.Port <> 0) then
     Exit;
   if FQueryActive and (FQueryCachedWan.Port <> 0) and (FQueryTarget = AId) then
@@ -3522,21 +3604,19 @@ end;
 procedure TP2PApplication.PumpFriendDiscovery;
 var
   ANow: UInt64;
-  AEndpoint: TPeerEndpoint;
   APeers: TArray<string>;
 begin
   ANow := GetTickCount64;
   if ANow < FNextFriendLookup then
     Exit;
   FNextFriendLookup := ANow + FRIEND_LOOKUP_INTERVAL_MS;
-  AEndpoint := FDiscoveryActual;
   if not HasAutomaticDirectory then
     Exit;
   APeers := FChatNode.OfflineFriendSyncPeers;
   if Length(APeers) = 0 then
     Exit;
   FFriendLookupIndex := FFriendLookupIndex mod Length(APeers);
-  BeginPeerListQuery(APeers[FFriendLookupIndex], AEndpoint, nil);
+  FStack.RequestDirectory(StringToGUID(APeers[FFriendLookupIndex]));
   Inc(FFriendLookupIndex);
 end;
 
@@ -3572,7 +3652,7 @@ begin
     AId := GUIDToString(APeer.Id);
     if SameText(AId, FDiscoveryPeer) or not NeedsDirectSearch(AId) then
       Continue;
-    BeginPeerListQuery(AId, FDiscoveryActual, nil);
+    FStack.RequestDirectory(APeer.Id);
     FNextOfflineLookup := ANow + OFFLINE_PEER_LOOKUP_SPACING_MS;
     Exit;
   end;
@@ -3606,7 +3686,8 @@ var
   begin
     if not Assigned(ACandidate) or SameText(ACandidate.PeerId, FQueryTarget) then
       Exit(False);
-    if not FQueryLookup.TakeNext(BoolToStr(ALan, True) + ACandidate.PeerId) then
+    if not FQueryLookup.TakeNext(BoolToStr(ALan, True) + ACandidate.PeerId +
+      '/' + UIntToStr(ACandidate.InboundId)) then
       Exit(False);
     FQuerySourceIsLan := ALan;
     FQueryAutoSuperNode := AAutoSuperNode;
@@ -3662,6 +3743,8 @@ var
   APeerId: string;
   AAuthenticated: Boolean;
   AEndpoints: TArray<TPeerEndpoint>;
+  AReady: TArray<UInt64>;
+  AChanged: Boolean;
   ANow: UInt64;
 begin
   if not FHasMarkedDirectory then
@@ -3679,6 +3762,7 @@ begin
       APeers := FManualRelayPeers;
     end;
   end;
+  AChanged := False;
   for APeer in APeers do
   begin
     if IsEqualGUID(APeer.Id, FLocalId) then
@@ -3692,8 +3776,16 @@ begin
       Continue;
     FSessionNode.SecurityStatus(APeerId, AAuthenticated);
     if (APeer.PublicKey = '') or AAuthenticated then
+    begin
       AEndpoints := AEndpoints + [AConnection.Endpoint];
+      AReady := AReady + [AConnection.InboundId];
+      if TArray.IndexOf<UInt64>(FReadyDirectories, AConnection.InboundId) < 0 then
+        AChanged := True;
+    end;
   end;
+  FReadyDirectories := AReady;
+  if AChanged then
+    FStack.DirectoryAvailable;
   FManualRelayPeers := AManualPeers;
   FStack.SetPermittedRelays(AEndpoints);
 end;
@@ -3743,25 +3835,17 @@ begin
   end;
   if FQueryAutomatic then
   begin
-    if (FQuerySearchRound <> FStack.SearchRound(StringToGUID(FQueryTarget))) or
+    if ((FQueryTicket.Serial <> 0) and not FStack.IsCurrentQuery(FQueryTicket)) or
+      (FQuerySearchRound <> FStack.SearchRound(StringToGUID(FQueryTarget))) or
       not NeedsDirectSearch(FQueryTarget, FQueryPreferredRelay.Port <> 0) then
     begin
-      FQueryActive := False;
-      FStartupQuery := False;
+      EndDirectory(True);
       Exit;
     end;
-    if FQueryLookup.InBackoff(GetTickCount64) then
-      Exit;
     FQueryPeer := '';
-    if FQueryLookup.CanSelect(GetTickCount64) and not SelectQueryDirectory then
+    if not FQueryLookup.CanSelect(GetTickCount64) or not SelectQueryDirectory then
     begin
-      if not FQueryLookup.HasTriedSource and (GetTickCount64 < FQueryDeadline) then
-        Exit;
-    end;
-    if FQueryPeer = '' then
-    begin
-      FQueryActive := False;
-      FStartupQuery := False;
+      EndDirectory(True);
       Exit;
     end;
   end
@@ -3783,36 +3867,43 @@ begin
     Exit;
   end;
   LogConnection('wan.query_sent peer=' + FQueryTarget + ' server_peer=' + FQueryPeer);
-  FQueryThread := TThread.CreateAnonymousThread(
-    {作用：执行一次目录读取。使用位置：RPC 调用线程。
-     实现方法：保存错误供通讯所有者报告。写入时间：2026-11-25 17:00。}
-    procedure
+  try
+    FQueryThread := TThread.CreateAnonymousThread(
+      {作用：执行一次目录读取。使用位置：RPC 调用线程。
+       实现方法：保存错误供通讯所有者报告。写入时间：2026-11-25 17:00。}
+      procedure
+      begin
+        try
+          FetchPeerList;
+        except
+          on AError: Exception do
+            FQueryError := AError.Message;
+        end;
+      end);
+    FQueryThread.FreeOnTerminate := False;
+    FQueryThread.Start;
+  except
+    on E: Exception do
     begin
-      try
-        FetchPeerList;
-      except
-        on AError: Exception do
-          FQueryError := AError.Message;
-      end;
-    end);
-  FQueryThread.FreeOnTerminate := False;
-  FQueryThread.Start;
+      FreeAndNil(FQueryThread);
+      FQueryError := E.Message;
+      CompletePeerList;
+    end;
+  end;
 end;
 
 {作用：推进 WAN 策略的目录查询。使用位置：WAN 策略轮询。
- 实现方法：保持缓存超时、启动、好友和周期查询原有顺序，共用一个 RPC 槽。
+ 实现方法：所有离线需求交给各自任务，只有实际查询占用 RPC 槽。
  写入时间：2026-12-18 23:38。}
 procedure TP2PApplication.DiscoverWanPaths;
 begin
+  PumpStartupWanPeers;
+  if Assigned(FPeerListRpc) then
+    PumpFriendDiscovery;
+  PumpOfflinePeerDiscovery;
   PumpWanRecovery;
   if not FQueryActive then
     PumpCachedWanPunch;
-  if not FQueryActive then
-    PumpStartupWanPeers;
-  if not FQueryActive and Assigned(FPeerListRpc) then
-    PumpFriendDiscovery;
-  if not FQueryActive then
-    PumpOfflinePeerDiscovery;
 end;
 
 {作用：入库并返回表格快照。使用位置：通讯所有者收取一轮结果时。
@@ -3825,15 +3916,14 @@ var
   ADone: TPeerRowsReady;
   AErrorText: string;
   AStartupRoute: Boolean;
+  ASelected: TStableConnectionStatus;
   ADirectory: IStableConnection;
 begin
   AStartupRoute := False;
-  if FQueryAutomatic and (FQuerySearchRound <> FStack.SearchRound(StringToGUID(FQueryTarget))) then
+  if FQueryAutomatic and (((FQueryTicket.Serial <> 0) and not FStack.IsCurrentQuery(FQueryTicket)) or
+    (FQuerySearchRound <> FStack.SearchRound(StringToGUID(FQueryTarget)))) then
   begin
-    FQueryActive := False;
-    FStartupQuery := False;
-    FQueryRows := nil;
-    FQueryError := '';
+    EndDirectory(True);
     Exit;
   end;
   if FQueryAutomatic and (FQueryError = '') and
@@ -3865,6 +3955,12 @@ begin
         if not IsEqualGUID(APeer.Id, FLocalId) and
           (Assigned(FQueryDone) or NeedsDirectSearch(GUIDToString(APeer.Id), FQueryPreferredRelay.Port <> 0)) then
         begin
+          if FQueryAutomatic and not FQuerySourceIsLan and not FQueryRelaySupported and
+            SameRelayEndpoint(FQueryCachedWan, APeer.Wan) then
+          begin
+            LogConnection('wan.no_relay_for_failed_endpoint peer=' + FQueryTarget);
+            Continue;
+          end;
           if FStartupQuery and SameText(GUIDToString(APeer.Id), FQueryTarget) then
             AStartupRoute := True;
           FQueryHasCandidate := True;
@@ -3875,11 +3971,12 @@ begin
             FStack.OfferObservedEndpoint(APeer.Id, APeer.Wan,
               WAN_DIRECT_OBSERVATION_MS - FQueryRemoteAgeMs);
           end
-          else if FSessions.IsOnline(GUIDToString(APeer.Id)) then
+          else if FStableNode.SelectedPath(GUIDToString(APeer.Id), ASelected) <> sppNone then
             FStack.OfferObservedEndpoint(APeer.Id, APeer.Wan, WAN_DIRECT_OBSERVATION_MS)
           else if FQueryRelaySupported and ValidPeerListEndpoint(FQueryLocalWan) then
             FStack.TryDirectThenRelay(FQueryEndpoint, FQueryLocalWan, APeer.Wan, APeer.Id,
-              FQueryRemoteBoot, FQueryRemoteAgeMs, SameRelayEndpoint(FQueryCachedWan, APeer.Wan))
+              FQueryRemoteBoot, FQueryRemoteAgeMs, SameRelayEndpoint(FQueryCachedWan, APeer.Wan),
+              FQueryDiscoveryGeneration)
           else
           begin
             LogConnection(Format('punch.skipped reason=no_local_wan_endpoint peer=%s endpoint=%s:%d',
@@ -3910,9 +4007,9 @@ begin
   begin
     if FQueryError <> '' then
       LogConnection('wan.query_failed peer=' + FQueryTarget + ' server_peer=' + FQueryPeer +
-        ' error=' + FQueryError)
-    else if FQueryHasCandidate then
-      FQueryLookup.WaitForCandidate(GetTickCount64, AUTOMATIC_ROUTE_CHECK_MS);
+        ' error=' + FQueryError);
+    if (FQueryTicket.Serial <> 0) or FQueryHasCandidate then
+      EndDirectory(False);
     FQueryLocalWan := Default(TPeerEndpoint);
     FQueryRelaySupported := False;
     FQueryRemoteBoot := '';
@@ -4269,7 +4366,7 @@ var
   AId: TGUID;
 begin
   AId := StringToGUID(APeerId);
-  if FStack.PeerPhase(AId) in [pcpPunchingWan, pcpConnectingPunchedWan, pcpConnectingRelay] then
+  if FStack.PeerPhase(AId) = pcpConnectingRelay then
     Exit(False);
   if APunchRefresh then
     Exit(FStack.CanDiscoverPath(AId, sppPunched));
@@ -4344,6 +4441,8 @@ begin
     begin
       Result := CompareText(AFirst.Peer.PeerId, ASecond.Peer.PeerId);
     end));
+  if Length(ASources) > Length(FLanSources) then
+    FStack.DirectoryAvailable;
   FLanSources := ASources;
   FLanDirectory.Publish(AAllowed, AEntries);
 end;
@@ -4359,6 +4458,37 @@ begin
   if FLanDirectory.ReadFor(APeerId, ARpcProof, AEntries) then
     Exit(TLanPeerDiscoveryService.Create(AEntries));
   Result := TLanPeerDiscoveryService.Create(nil);
+end;
+
+{作用：核实目录公布的端点仍属当前直连。使用位置：目录服务 RPC 线程。
+ 实现方法：只使用带锁的 Peer、连接及路由查询，目标还须本次 PONG 匹配。
+ 持有连接接口，等待返回后复查选中端点、代次及绑定。写入时间：2026-12-31 16:31。}
+function TP2PApplication.CheckDirectoryPeer(const APeerId, AIP: string; APort: Word;
+  AProbe: Boolean): string;
+var
+  AEndpoint: TPeerEndpoint;
+  AConnection: IStableConnection;
+  APeer: IPeer;
+  AGeneration: UInt64;
+begin
+  Result := '';
+  AEndpoint.IP := AIP;
+  AEndpoint.Port := APort;
+  APeer := FStableNode.GetPeer(APeerId);
+  if not Assigned(APeer) or not SameRelayEndpoint(APeer.Endpoint, AEndpoint) or
+    FStack.HasRelayBinding(AEndpoint) then
+    Exit;
+  AConnection := FStableNode.FindConnection(AEndpoint);
+  if not Assigned(AConnection) or not AConnection.StableReady or
+    not SameText(AConnection.PeerId, APeerId) then
+    Exit;
+  AGeneration := AConnection.InboundId;
+  if AProbe and not FStableNode.ConfirmDirectPeer(AConnection) then
+    Exit;
+  if SameRelayEndpoint(APeer.Endpoint, AEndpoint) and not FStack.HasRelayBinding(AEndpoint) and
+    (FStableNode.FindConnection(AEndpoint) = AConnection) and AConnection.StableReady and
+    (AConnection.InboundId = AGeneration) then
+    Result := AConnection.RemoteBoot;
 end;
 
 {作用：续租 WAN 直收端点。使用位置：通讯线程处理已经确认的握手或有效心跳。
@@ -4535,7 +4665,8 @@ begin
   FreeAndNil(FSuperNodeVerification);
   FStartupDetection.Free;
   FCachedWanPunches.Free;
-  FWanRecoveries.Free;
+  FRecoveryQueue.Free;
+  FDirectoryQueue.Free;
   FPeerProbeUntil.Free;
   FQueryDone := nil;
   FPeerListRpc.Free;

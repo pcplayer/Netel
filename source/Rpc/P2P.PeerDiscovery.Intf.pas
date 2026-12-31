@@ -18,6 +18,14 @@ type
 
   TWanPeerEndpoints = array of TWanPeerEndpoint;
 
+  TDirectoryPeerCheck = function(const APeerId, AIP: string; APort: Word;
+    AProbe: Boolean): string of object;
+
+  TWanPeerRoute = record
+    Target, Source: TWanPeerEndpoint;
+    TargetBootId: string;
+  end;
+
   TWanPeerObservation = record
     IP: string;
     Port: Integer;
@@ -48,6 +56,7 @@ type
     function FindPeer(const APeerId: string): TWanPeerEndpoints;
     function SupportsRelay: Boolean;
     function RecentPeer(const APeerId: string): TWanPeerObservation;
+    function ResolvePeer(const APeerId, ASourceId: string): TWanPeerRoute;
   end;
 
 implementation

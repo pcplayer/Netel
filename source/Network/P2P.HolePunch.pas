@@ -18,7 +18,8 @@ type
     AVerified: TPeerEndpoint; AGeneration: UInt64) of object;
   THolePunchDirectInvite = function(const APeerId: TGUID; const AActual: TPeerEndpoint;
     out AServer, ASource, ACandidate: TPeerEndpoint; out AGeneration: UInt64): Boolean of object;
-  THolePunchOfferAllowed = function(const APeerId: TGUID): Boolean of object;
+  THolePunchOfferAllowed = function(const APeerId: TGUID; const AServer, ACandidate: TPeerEndpoint;
+    out AGeneration: UInt64): Boolean of object;
 
   THolePunch = class
   private type
@@ -248,7 +249,7 @@ begin
        AEndpoint.IP, AEndpoint.Port, ATransaction.FProbesSent, ATransaction.FProbesReceived]));
 end;
 
-{作用：启动带转发兜底的打洞。使用位置：首次直连握手超时。
+{作用：启动打洞。使用位置：转发就绪后和直连复核。
  实现方法：创建事务，保存候选和转发源，由 Pump 发邀请与探测。
  写入时间：2026-11-29 01:00。}
 function THolePunch.StartFlow(const APeerId: TGUID;
@@ -338,7 +339,8 @@ begin
     AGeneration := 0;
     if AData.Context.ViaRelay then
     begin
-      if Assigned(FOnRelayOfferAllowed) and not FOnRelayOfferAllowed(AFrame.SenderId) then
+      if Assigned(FOnRelayOfferAllowed) and
+        not FOnRelayOfferAllowed(AFrame.SenderId, AData.Context.RelayServer, AData.Endpoint, AGeneration) then
         Exit;
       AServer := AData.Context.RelayServer;
       ASource := AData.Context.RelaySource;

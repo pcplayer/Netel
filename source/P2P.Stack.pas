@@ -6,33 +6,19 @@ uses
   System.SysUtils, System.Generics.Collections, P2P.Comm.Intf, P2P.Udp.Intf, P2P.Settings,
   P2P.Connection.Intf, P2P.Stable.Intf, P2P.StableConnection.Intf, P2P.StableDeliveryChannels.Intf,
   P2P.StableTransport, P2P.UdpTransport, P2P.Relay.Client, P2P.HolePunch, P2P.Discovery,
-  P2P.Peer.Intf, P2P.PeerList;
+  P2P.Peer.Intf, P2P.PeerList, P2P.PeerConnect;
 
 type
   TCachedWanTimeout = procedure(const APeerId: TGUID; const AEndpoint: TPeerEndpoint) of object;
   TPeerPathDiscovery = procedure of object;
   TPeerLanFound = procedure(const APeerId: TGUID;
     const AEndpoint: TPeerEndpoint) of object;
-  TPeerConnectionPhase = (pcpDiscoveringLan, pcpConnectingWan, pcpPunchingWan,
-    pcpConnectingPunchedWan, pcpConnectingRelay, pcpLanDirect, pcpWanDirect,
+  TPeerConnectionPhase = (pcpDiscoveringLan, pcpConnectingWan, pcpConnectingRelay, pcpLanDirect, pcpWanDirect,
     pcpPunchedDirect, pcpRelayed);
 
   TP2PStack = class
   private type
-    TPeerSearch = record
-      Lan: TPeerEndpoint;
-      CachedWanPending: TPeerEndpoint;
-      Wan: TPunchRequest;
-      Round: UInt64;
-      Phase: TPeerConnectionPhase;
-      Pending: array[TStablePeerPath] of TPunchRequest;
-      HoldUntil: array[TStablePeerPath] of UInt64;
-    end;
-    THandshakeAttempt = record
-      Path: TStablePeerPath;
-      Endpoint: TPeerEndpoint;
-      Request: TPunchRequest;
-    end;
+    TPeerSearch = TPeerConnectMachine;
     TPathStrategy = class
     protected
       FStack: TP2PStack;
@@ -44,7 +30,6 @@ type
       function CanDiscover(const APeerId: TGUID): Boolean; virtual;
       function Matches(const AStatus: TStableConnectionStatus): Boolean; virtual; abstract;
       procedure Start(const ARequest: TPunchRequest; ANow: UInt64); virtual; abstract;
-      procedure HandshakeEnded(const ARequest: TPunchRequest); virtual;
       procedure SelectionChanged(const APeerId: TGUID; ASelected: TStablePeerPath;
         const AEndpoint: TPeerEndpoint; APathLost: Boolean); virtual;
     end;
@@ -69,24 +54,18 @@ type
       function CanDiscover(const APeerId: TGUID): Boolean; override;
       function Matches(const AStatus: TStableConnectionStatus): Boolean; override;
       procedure Start(const ARequest: TPunchRequest; ANow: UInt64); override;
-      procedure HandshakeEnded(const ARequest: TPunchRequest); override;
       procedure SelectionChanged(const APeerId: TGUID; ASelected: TStablePeerPath;
         const AEndpoint: TPeerEndpoint; APathLost: Boolean); override;
     end;
     TPunchPathStrategy = class(TPathStrategy)
-    private
-      procedure StartInitial(const ARequest: TPunchRequest; ANow: UInt64);
     public
       function Matches(const AStatus: TStableConnectionStatus): Boolean; override;
       procedure Start(const ARequest: TPunchRequest; ANow: UInt64); override;
-      procedure HandshakeEnded(const ARequest: TPunchRequest); override;
-      procedure InitialResult(const ARequest: TPunchRequest);
       procedure SelectionChanged(const APeerId: TGUID; ASelected: TStablePeerPath;
         const AEndpoint: TPeerEndpoint; APathLost: Boolean); override;
     end;
     TRelayPathStrategy = class(TPathStrategy)
     public
-      procedure HandshakeEnded(const ARequest: TPunchRequest); override;
       function Matches(const AStatus: TStableConnectionStatus): Boolean; override;
       procedure Start(const ARequest: TPunchRequest; ANow: UInt64); override;
     end;
@@ -100,17 +79,17 @@ type
     FRelayNode: TRelayClient;
     FRelayLifetime: ICommReceiver;
     FDiscovery: TPeerDiscovery;
-    FFallback: TDictionary<string, THandshakeAttempt>;
+    FAttemptOwners: TDictionary<UInt64, TGUID>;
     FVerifiedPunch: TDictionary<string, Boolean>;
-    FHandshakeResults: TThreadList<THandshakeAttempt>;
+    FHandshakeResults: TThreadList<TPathEvent>;
     // 仅由通讯 Worker 写入和读取，发送线程只提交原请求快照。
-    FPeerSearches: TDictionary<TGUID, TPeerSearch>;
+    FPeerSearches: TObjectDictionary<TGUID, TPeerSearch>;
+    FOnDirectoryNeeded: TDirectoryNeeded;
     FPathStrategies: TObjectList<TPathStrategy>;
     FPathWork: TDictionary<TGUID, UInt64>;
     FOnLanDiscoveryStarted, FOnWanDiscovery: TPeerPathDiscovery;
     FOnLanFound: TPeerLanFound;
     FOnConnectionLog: TConnectionLogEvent;
-    FOnCachedWanTimeout: TCachedWanTimeout;
     FOnWanRecovery: TCachedWanTimeout;
     function ReadDiscoveryPath(const ARequest: TPunchRequest): TDiscoveryPath;
     function ApplyVerifiedRoute(const ARequest: TPunchRequest; AGeneration: UInt64): Boolean;
@@ -122,18 +101,18 @@ type
     procedure QueuePath(APath: TStablePeerPath; const ARequest: TPunchRequest);
     procedure RunPathCandidates(ANow: UInt64);
     procedure CancelCandidate(const ACandidate, ASelected: TPeerEndpoint);
-    procedure TrackHandshake(APath: TStablePeerPath; const AEndpoint: TPeerEndpoint;
-      const ARequest: TPunchRequest);
+    function Machine(const APeerId: TGUID): TPeerSearch;
+    procedure HandlePathEvent(const AEvent: TPathEvent);
+    procedure StartPath(APath: TStablePeerPath; const ARequest: TPunchRequest; ANow: UInt64);
+    procedure FinishPath(ASearch: TPeerSearch; ANow: UInt64);
+    procedure RunMachine(ASearch: TPeerSearch; ANow: UInt64);
     function PeerPath(const APeerId: TGUID): TStablePeerPath;
-    procedure ChangePhase(const APeerId: TGUID; APhase: TPeerConnectionPhase;
-      AAdvanceRound: Boolean = False);
     procedure PathSelected(const AStatus: TStableConnectionStatus);
-    function MayAcceptPunch(const APeerId: TGUID): Boolean;
-    function CurrentSearch(const ARequest: TPunchRequest): Boolean;
+    function MayAcceptPunch(const APeerId: TGUID; const AServer, ACandidate: TPeerEndpoint;
+      out AGeneration: UInt64): Boolean;
     procedure Log(const AEvent: string; const AEndpoint: P2P.Comm.Intf.TPeerEndpoint);
     procedure LogHandshakeReject(const APeer, ALine: string);
-    procedure ConnectionEnded(const AEndpoint: P2P.Comm.Intf.TPeerEndpoint;
-      AHandshakeTimeout: Boolean);
+    procedure PostPathEvent(const AEvent: TPathEvent);
     function GetHolePunch: THolePunch;
     procedure SetRelayRefresh(const AHandler: TDiscoveryRelayRefresh);
     function GetSessionSendInPin: ICommSender;
@@ -147,11 +126,20 @@ type
     procedure TryDirectThenRelay(const ASource, APeer: P2P.Comm.Intf.TPeerEndpoint); overload;
     procedure TryDirectThenRelay(const AServer, ASource, APeer: P2P.Comm.Intf.TPeerEndpoint;
       const APeerId: TGUID; const ABootId: string = ''; AAgeMs: Integer = 0;
-      ADirectFailed: Boolean = False); overload;
+      ADirectFailed: Boolean = False; AServerGeneration: UInt64 = 0); overload;
     procedure TrackCachedWan(const APeerId: TGUID; const AEndpoint: TPeerEndpoint;
       ALookupOnFailure: Boolean = True; AStartupCache: Boolean = False);
     procedure AddLanCandidate(const APeerId: TGUID; const AEndpoint: TPeerEndpoint);
     procedure DiscoverPaths;
+    procedure RequestDirectory(const APeerId: TGUID; ARecovery: Boolean = False);
+    function AcquireDirectory(const ATicket: TDirectoryTicket; out ALookup: TDiscoveryLookup;
+      out AFailed: TPeerEndpoint): Boolean;
+    function IsCurrentQuery(const ATicket: TDirectoryTicket): Boolean;
+    procedure CompleteDirectory(const ATicket: TDirectoryTicket; const ALookup: TDiscoveryLookup;
+      AExhausted: Boolean);
+    procedure DirectoryAvailable;
+    function ConnectStage(const APeerId: TGUID; out ARetryAt: UInt64): TConnectStage;
+    property OnDirectoryNeeded: TDirectoryNeeded write FOnDirectoryNeeded;
     function CanTryPath(const APeerId: TGUID; APath: TStablePeerPath): Boolean;
     function CanDiscoverPath(const APeerId: TGUID; APath: TStablePeerPath): Boolean;
     function SearchRound(const APeerId: TGUID): UInt64;
@@ -168,7 +156,6 @@ type
     function IsHolePunched(const AEndpoint: P2P.Comm.Intf.TPeerEndpoint): Boolean;
     property HolePunch: THolePunch read GetHolePunch;
     property OnConnectionLog: TConnectionLogEvent write FOnConnectionLog;
-    property OnCachedWanTimeout: TCachedWanTimeout write FOnCachedWanTimeout;
     property OnWanRecovery: TCachedWanTimeout write FOnWanRecovery;
     property OnRelayRefresh: TDiscoveryRelayRefresh write SetRelayRefresh;
     property OnLanDiscoveryStarted: TPeerPathDiscovery write FOnLanDiscoveryStarted;
@@ -195,7 +182,7 @@ uses
 
 const
   PUNCH_DIRECT_CHECK_MS = 5000;
-  LAN_CANDIDATE_WAIT_MS = 4000;
+  MAX_PEER_STEPS = 12;
   LAN_PORT_COUNT = 20;
   LAN_DISCOVERY_INTERVAL_MS = 10000;
   LAN_RECEIVE_BATCH = 32;
@@ -222,12 +209,6 @@ end;
 function TP2PStack.TPathStrategy.CanDiscover(const APeerId: TGUID): Boolean;
 begin
   Result := FStack.CanTryPath(APeerId, Path);
-end;
-
-{作用：向原策略交还握手失败。使用位置：通讯 Worker 消费队列。
- 实现方法：无后续策略的路径由常规发现重试。写入时间：2026-12-18 23:38。}
-procedure TP2PStack.TPathStrategy.HandshakeEnded(const ARequest: TPunchRequest);
-begin
 end;
 
 {作用：通知策略当前主路径变化。使用位置：通讯 Worker 提交路径后。
@@ -310,7 +291,9 @@ begin
       FStack.FOnLanDiscoveryStarted;
     FDiscoveryAt := ANow + LAN_DISCOVERY_INTERVAL_MS;
     Move(ATokenId, FDiscoveryToken, SizeOf(FDiscoveryToken));
+{$IFNDEF NETEL_LOOPBACK_TEST}
     BroadcastCandidates;
+{$ENDIF}
   end;
   for AIndex := 1 to LAN_RECEIVE_BATCH do
   begin
@@ -345,8 +328,7 @@ begin
     if ASearch.Lan.Port <> 0 then
       FStack.FStableNode.RemoveCandidateEndpoint(ASearch.Lan);
     ASearch.Lan := ARequest.Candidate;
-    ASearch.HoldUntil[Path] := ANow + LAN_CANDIDATE_WAIT_MS;
-    FStack.FPeerSearches[ARequest.PeerId] := ASearch;
+    ASearch.StartLan(ANow);
   end;
   FStack.FStableNode.AddCandidateEndpoint(ARequest.Candidate);
 end;
@@ -380,8 +362,6 @@ begin
   else if APathLost and (ASearch.Pending[Path].Candidate.Port = 0) then
   begin
     // 刚失效的已知 LAN 端点可以复测，恢复时无需再为它独占首连窗口。
-    ASearch.HoldUntil[Path] := 0;
-    FStack.FPeerSearches[APeerId] := ASearch;
     FStack.AddLanCandidate(APeerId, ASearch.Lan);
   end;
 end;
@@ -398,31 +378,9 @@ end;
  实现方法：等缓存端点出结果，再按当前路径判断是否还需要 WAN 候选。
  写入时间：2026-12-18 23:38。}
 function TP2PStack.TWanPathStrategy.CanDiscover(const APeerId: TGUID): Boolean;
-var
-  ASearch: TPeerSearch;
 begin
   Result := inherited CanDiscover(APeerId) and
-    (not FStack.FPeerSearches.TryGetValue(APeerId, ASearch) or (ASearch.CachedWanPending.Port = 0));
-end;
-
-{作用：处理普通 WAN 验证超时。使用位置：发送线程回报端点握手结果后。
- 实现方法：缺少路径时补查目录地址或提交打洞候选。写入时间：2026-12-18 23:38。}
-procedure TP2PStack.TWanPathStrategy.HandshakeEnded(const ARequest: TPunchRequest);
-var
-  ASearch: TPeerSearch;
-begin
-  if FStack.FPeerSearches.TryGetValue(ARequest.PeerId, ASearch) and
-    SameRelayEndpoint(ASearch.CachedWanPending, ARequest.Candidate) then
-  begin
-    ASearch.CachedWanPending := Default(TPeerEndpoint);
-    FStack.FPeerSearches[ARequest.PeerId] := ASearch;
-  end;
-  if FStack.PeerPath(ARequest.PeerId) <> sppNone then
-    Exit;
-  if ARequest.Server.Port <> 0 then
-    FStack.QueuePath(sppPunched, ARequest)
-  else if ARequest.LookupOnFailure and Assigned(FStack.FOnCachedWanTimeout) then
-    FStack.FOnCachedWanTimeout(ARequest.PeerId, ARequest.Candidate);
+    (FStack.PeerPhase(APeerId) <> pcpConnectingRelay);
 end;
 
 {作用：识别普通 WAN 直连。使用位置：握手结果分类。
@@ -445,18 +403,15 @@ begin
   if ASelected = Path then
     FStack.FRelayNode.SelectDirectPeer(AEndpoint);
   ASearch := FStack.FPeerSearches[APeerId];
-  if (ASelected <> sppNone) and (ASearch.CachedWanPending.Port <> 0) then
-  begin
-    ASearch.CachedWanPending := Default(TPeerEndpoint);
-    FStack.FPeerSearches[APeerId] := ASearch;
-  end;
   if APathLost then
   begin
     ARequest := ASearch.Pending[Path];
     if ARequest.Candidate.Port = 0 then
       ARequest := ASearch.Wan;
-    ASearch.CachedWanPending := ARequest.Candidate;
-    FStack.FPeerSearches[APeerId] := ASearch;
+    // 新轮次只复试已知地址，旧中继观察必须重新向目录核实。
+    ARequest.Server := Default(TPeerEndpoint);
+    ARequest.ServerGeneration := 0;
+    ARequest.Source := Default(TPeerEndpoint);
     if ARequest.Candidate.Port <> 0 then
       FStack.QueuePath(Path, ARequest);
     if Assigned(FStack.FOnWanRecovery) then
@@ -476,30 +431,16 @@ begin
     FStack.CancelCandidate(ASearch.Wan.Candidate, AEndpoint);
 end;
 
-{作用：推进首次互探或中继上的原地升级。使用位置：调度器选中打洞候选。
- 实现方法：使用选定代次的中继绑定，初次连接使用独立打洞事务。
+{作用：在转发就绪后启动原地升级。使用位置：调度器选中打洞候选。
+ 实现方法：复核主路径、端点和代次，首轮立即探测，重复通知由寻址模块去重。
  写入时间：2026-12-18 23:38。}
 procedure TP2PStack.TPunchPathStrategy.Start(const ARequest: TPunchRequest; ANow: UInt64);
 var
-  AStatus: TStableConnectionStatus;
+  AGeneration: UInt64;
 begin
-  if ARequest.Generation = 0 then
-    StartInitial(ARequest, ANow)
-  else if (FStack.FStableNode.SelectedPath(GUIDToString(ARequest.PeerId), AStatus) <> sppNone) and
-    (AStatus.Generation = ARequest.Generation) and SameRelayEndpoint(AStatus.Endpoint, ARequest.Candidate) then
-    FStack.FDiscovery.BeginRelayCheck(ARequest, ANow, False);
-end;
-
-{作用：处理实测端点的 Stable 握手超时。使用位置：首次打洞验证之后。
- 实现方法：仍未建立连接时将可用中继提交给下一策略。写入时间：2026-12-18 23:38。}
-procedure TP2PStack.TPunchPathStrategy.HandshakeEnded(const ARequest: TPunchRequest);
-begin
-  if FStack.PeerPath(ARequest.PeerId) <> sppNone then
-    Exit;
-  if ARequest.Server.Port <> 0 then
-    FStack.QueuePath(sppRelay, ARequest)
-  else
-    FStack.ChangePhase(ARequest.PeerId, pcpDiscoveringLan);
+  if FStack.MayAcceptPunch(ARequest.PeerId, ARequest.Server, ARequest.Candidate, AGeneration) and
+    (AGeneration = ARequest.Generation) then
+    FStack.FDiscovery.BeginRelayCheck(ARequest, ANow);
 end;
 
 {作用：识别打洞直连。使用位置：握手结果及原地切换后的分类。
@@ -526,14 +467,6 @@ begin
   end;
   if (ASelected = sppNone) or AHasRelay or not FStack.FStableNode.HigherPeerPath(Path, ASelected) then
     FStack.FDiscovery.CancelPeer(APeerId);
-end;
-
-{作用：确认未就绪的中继建连已失败。使用位置：收到握手失败结果后。
- 实现方法：映射退出后重新进入可寻址状态。写入时间：2026-12-18 23:38。}
-procedure TP2PStack.TRelayPathStrategy.HandshakeEnded(const ARequest: TPunchRequest);
-begin
-  if (FStack.PeerPhase(ARequest.PeerId) = pcpConnectingRelay) and not FStack.IsRelayed(ARequest.Candidate) then
-    FStack.ChangePhase(ARequest.PeerId, pcpDiscoveringLan);
 end;
 
 {作用：识别 UDP 转发连接。使用位置：握手结果分类。
@@ -603,7 +536,6 @@ constructor TP2PStack.Create(ASettings: TAppSettings; const AId: string;
 var
   ABootId: TGUID;
   ARelay, ASource, APeer: P2P.Comm.Intf.TPeerEndpoint;
-  APunchStrategy: TPunchPathStrategy;
   AUseSharedSettings: Boolean;
 begin
   inherited Create;
@@ -613,22 +545,20 @@ begin
   if not Assigned(APeers) then
     APeers := TPeerList.Instance;
 
-  FFallback := TDictionary<string, THandshakeAttempt>.Create;
+  FAttemptOwners := TDictionary<UInt64, TGUID>.Create;
   FVerifiedPunch := TDictionary<string, Boolean>.Create;
-  FHandshakeResults := TThreadList<THandshakeAttempt>.Create;
+  FHandshakeResults := TThreadList<TPathEvent>.Create;
   FHandshakeResults.Duplicates := dupAccept;
-  FPeerSearches := TDictionary<TGUID, TPeerSearch>.Create;
+  FPeerSearches := TObjectDictionary<TGUID, TPeerSearch>.Create([doOwnsValues]);
   FPathWork := TDictionary<TGUID, UInt64>.Create;
   // 这张表从高到低排列，同时提供调度器所执行的策略实例。
   FPathStrategies := TObjectList<TPathStrategy>.Create;
   FPathStrategies.Add(TLanPathStrategy.Create(Self, StringToGUID(AId), ASettings.Port));
   FPathStrategies.Add(TWanPathStrategy.Create(Self, sppWan, pcpWanDirect));
-  APunchStrategy := TPunchPathStrategy.Create(Self, sppPunched, pcpPunchedDirect);
-  FPathStrategies.Add(APunchStrategy);
+  FPathStrategies.Add(TPunchPathStrategy.Create(Self, sppPunched, pcpPunchedDirect));
   FPathStrategies.Add(TRelayPathStrategy.Create(Self, sppRelay, pcpRelayed));
   FDiscovery := TPeerDiscovery.Create(StringToGUID(AId),
     ReadDiscoveryPath, ApplyVerifiedRoute, RestoreDiscoveryRelay);
-  FDiscovery.OnInitialResult := APunchStrategy.InitialResult;
   FDiscovery.HolePunch.OnRelayOfferAllowed := MayAcceptPunch;
   FPool := TCommDataPool.Create;
   FDeliveredChannelsPool := TDeliveredChannelsPool.Create;
@@ -636,7 +566,7 @@ begin
   FDiscovery.HolePunch.OnSocket := FStableNode.SocketForPath;
   FStableNode.OnHandshakeReject := LogHandshakeReject;
   FNetwork := FStableNode;
-  FStableNode.OnConnectionEnded := ConnectionEnded;
+  FStableNode.OnPathEvent := PostPathEvent;
   FStableNode.PathClassifier := ClassifyPath;
   FStableNode.PathRank := PathRank;
   FStableNode.OnPathSelected := PathSelected;
@@ -680,11 +610,12 @@ begin
 end;
 
 {作用：为目录所见的两端地址发起连接。使用位置：目标 GUID 查询完成。
- 实现方法：保存同一服务器的映射，尝试已知端点，失败后同时启用转发和互探。
+ 实现方法：保存同一服务器的映射，尝试已知端点，已确认直连失败时直接排队转发。
  写入时间：2026-12-12 16:50。}
 procedure TP2PStack.TryDirectThenRelay(
   const AServer, ASource, APeer: P2P.Comm.Intf.TPeerEndpoint; const APeerId: TGUID;
-  const ABootId: string; AAgeMs: Integer; ADirectFailed: Boolean);
+  const ABootId: string; AAgeMs: Integer; ADirectFailed: Boolean;
+  AServerGeneration: UInt64);
 var
   ARequest: TPunchRequest;
 begin
@@ -693,16 +624,18 @@ begin
   ARequest.Source := ASource;
   ARequest.Candidate := APeer;
   ARequest.PeerId := APeerId;
+  ARequest.ServerGeneration := AServerGeneration;
+  ARequest.MappingUntil := GetTickCount64 + 10000;
   ARequest.Alternates := FDiscovery.PredictEndpoints(ARequest, ABootId, AAgeMs);
   if ADirectFailed then
-    QueuePath(sppPunched, ARequest)
+    QueuePath(sppRelay, ARequest)
   else
     QueuePath(sppWan, ARequest);
 end;
 
-{作用：关联好友的缓存公网候选和超时回调。
+{作用：关联已知 Peer 的缓存公网候选和超时回调。
  使用位置：通讯所有者恢复本地 Peer 表。
- 实现方法：保存不含中转参数的回退条目，等待实际握手超时再查询目录。
+ 实现方法：独立保存缓存候选，允许在握手期间并行查询目录。
  写入时间：2026-12-14 03:08。}
 procedure TP2PStack.TrackCachedWan(const APeerId: TGUID; const AEndpoint: TPeerEndpoint;
   ALookupOnFailure, AStartupCache: Boolean);
@@ -713,14 +646,13 @@ begin
   ARequest := Default(TPunchRequest);
   ARequest.PeerId := APeerId;
   ARequest.Candidate := AEndpoint;
-  ARequest.LookupOnFailure := ALookupOnFailure;
   if AStartupCache and CanTryPath(APeerId, sppWan) then
   begin
-    FPeerSearches.TryGetValue(APeerId, ASearch);
-    ASearch.CachedWanPending := AEndpoint;
+    ASearch := Machine(APeerId);
     ASearch.Wan := ARequest;
-    FPeerSearches.AddOrSetValue(APeerId, ASearch);
   end;
+  if ALookupOnFailure then
+    RequestDirectory(APeerId);
   QueuePath(sppWan, ARequest);
 end;
 
@@ -798,27 +730,94 @@ var
 begin
   if (ARequest.Candidate.Port = 0) or not CanTryPath(ARequest.PeerId, APath) then
     Exit;
-  FPeerSearches.TryGetValue(ARequest.PeerId, ASearch);
-  ASearch.Pending[APath] := ARequest;
-  FPeerSearches.AddOrSetValue(ARequest.PeerId, ASearch);
+  ASearch := Machine(ARequest.PeerId);
+  ASearch.Offer(APath, ARequest);
   FPathWork.AddOrSetValue(ARequest.PeerId, 0);
 end;
 
-{作用：关联待完成握手的策略和快照。使用位置：策略启动直连尝试。
- 实现方法：向发送线程可消费的端点索引登记不可变请求。写入时间：2026-12-18 23:38。}
-procedure TP2PStack.TrackHandshake(APath: TStablePeerPath; const AEndpoint: TPeerEndpoint;
-  const ARequest: TPunchRequest);
-var
-  AAttempt: THandshakeAttempt;
+{作用：根据目标取得唯一状态机。使用位置：发现、就绪或恢复事件。
+ 实现方法：在通讯 Worker 内按 GUID 延迟建立。写入时间：2026-12-31 20:13。}
+function TP2PStack.Machine(const APeerId: TGUID): TPeerSearch;
 begin
-  AAttempt.Path := APath;
-  AAttempt.Endpoint := AEndpoint;
-  AAttempt.Request := ARequest;
-  TMonitor.Enter(FFallback);
-  try
-    FFallback.AddOrSetValue(AEndpoint.IP + ':' + IntToStr(AEndpoint.Port), AAttempt);
-  finally
-    TMonitor.Exit(FFallback);
+  if not FPeerSearches.TryGetValue(APeerId, Result) then
+  begin
+    Result := TPeerSearch.Create(APeerId);
+    FPeerSearches.Add(APeerId, Result);
+  end;
+end;
+
+{作用：提交连接意图。使用位置：应用层自动查找。
+ 实现方法：仅标记需求，实际请求由状态机决定。写入时间：2026-12-31 20:13。}
+procedure TP2PStack.RequestDirectory(const APeerId: TGUID; ARecovery: Boolean);
+begin
+  if IsEqualGUID(APeerId, TGUID.Empty) or not Assigned(FOnDirectoryNeeded) then
+    Exit;
+  Machine(APeerId).Demand(ARecovery);
+  FPathWork.AddOrSetValue(APeerId, 0);
+end;
+
+{作用：校验异步结果。使用位置：应用层消费目录答复前。
+ 实现方法：目标、轮次和请求编号同时匹配。写入时间：2026-12-31 20:13。}
+function TP2PStack.IsCurrentQuery(const ATicket: TDirectoryTicket): Boolean;
+var
+  ASearch: TPeerSearch;
+begin
+  Result := FPeerSearches.TryGetValue(ATicket.PeerId, ASearch) and ASearch.Accepts(ATicket);
+end;
+
+{作用：取出该目标的目录进度。使用位置：应用取得 RPC 槽后。
+ 实现方法：旧票据直接丢弃，已失败端点按本轮实际结果返回。写入时间：2026-12-31 20:13。}
+function TP2PStack.AcquireDirectory(const ATicket: TDirectoryTicket; out ALookup: TDiscoveryLookup;
+  out AFailed: TPeerEndpoint): Boolean;
+var
+  ASearch: TPeerSearch;
+begin
+  Result := FPeerSearches.TryGetValue(ATicket.PeerId, ASearch) and
+    ASearch.Acquire(ATicket, GetTickCount64, ALookup);
+  if Result then
+  begin
+    AFailed := ASearch.Failed;
+    FPathWork.AddOrSetValue(ATicket.PeerId, 0);
+  end;
+end;
+
+{作用：结算一次查询。使用位置：释放自动执行槽。
+ 实现方法：只唤醒本轮仍在等待的目标。写入时间：2026-12-31 20:13。}
+procedure TP2PStack.CompleteDirectory(const ATicket: TDirectoryTicket;
+  const ALookup: TDiscoveryLookup; AExhausted: Boolean);
+begin
+  if not IsCurrentQuery(ATicket) then
+    Exit;
+  FPeerSearches[ATicket.PeerId].Complete(ATicket, ALookup, AExhausted);
+  FPathWork.AddOrSetValue(ATicket.PeerId, 0);
+end;
+
+{作用：唤醒等待新来源的目标。使用位置：发现节点重新就绪。
+ 实现方法：唤醒等待查证的直连及已退避的任务，不重置握手。写入时间：2026-12-31 20:13。}
+procedure TP2PStack.DirectoryAvailable;
+var
+  ASearch: TPeerSearch;
+begin
+  for ASearch in FPeerSearches.Values do
+    if ASearch.Stage in [cpRetry, cpWaitLan, cpWaitWan] then
+    begin
+      ASearch.SourceAvailable;
+      FPathWork.AddOrSetValue(ASearch.PeerId, 0);
+    end;
+end;
+
+{作用：读取连接进度。使用位置：通讯线程发布只读快照。
+ 实现方法：未建任务返回空闲，不因查看而创建任务。写入时间：2026-12-31 20:13。}
+function TP2PStack.ConnectStage(const APeerId: TGUID; out ARetryAt: UInt64): TConnectStage;
+var
+  ASearch: TPeerSearch;
+begin
+  ARetryAt := 0;
+  Result := cpIdle;
+  if FPeerSearches.TryGetValue(APeerId, ASearch) then
+  begin
+    Result := ASearch.Stage;
+    ARetryAt := ASearch.RetryAt;
   end;
 end;
 
@@ -844,42 +843,87 @@ procedure TP2PStack.RunPathCandidates(ANow: UInt64);
 var
   AId: TGUID;
   ASearch: TPeerSearch;
-  ARequest: TPunchRequest;
-  AStrategy: TPathStrategy;
-  AHoldUntil, AWaitUntil: UInt64;
 begin
   for AId in FPathWork.Keys.ToArray do
   begin
     if ANow < FPathWork[AId] then
       Continue;
     FPathWork.Remove(AId);
-    AHoldUntil := 0;
-    AWaitUntil := 0;
-    for AStrategy in FPathStrategies do
-    begin
-      ASearch := FPeerSearches[AId];
-      ARequest := ASearch.Pending[AStrategy.Path];
-      if ARequest.Candidate.Port <> 0 then
+    ASearch := FPeerSearches[AId];
+    try
+      RunMachine(ASearch, ANow);
+    except
+      on AError: Exception do
       begin
-        if ANow >= AHoldUntil then
-        begin
-          ASearch.Pending[AStrategy.Path] := Default(TPunchRequest);
-          FPeerSearches[AId] := ASearch;
-          if CanTryPath(AId, AStrategy.Path) then
-            AStrategy.Start(ARequest, ANow);
-        end
-        else if AWaitUntil = 0 then
-          AWaitUntil := AHoldUntil;
-      end;
-      if (PeerPath(AId) = sppNone) and CanTryPath(AId, AStrategy.Path) then
-      begin
-        ASearch := FPeerSearches[AId];
-        AHoldUntil := Max(AHoldUntil, ASearch.HoldUntil[AStrategy.Path]);
+        FPathWork.AddOrSetValue(AId, ANow + 1000);
+        ASearch.Retry(ANow);
+        Log('connect.error peer=' + GUIDToString(AId) + ' error=' + AError.ClassName,
+          ASearch.Wan.Candidate);
       end;
     end;
-    if (AWaitUntil <> 0) and not FPathWork.ContainsKey(AId) then
-      FPathWork.Add(AId, AWaitUntil);
   end;
+end;
+
+{作用：执行一个目标的有限步调度。使用位置：到期或事件唤醒。
+ 实现方法：只执行状态机给出的动作，未完成时保留下一次调度时间。写入时间：2026-12-31 20:13。}
+procedure TP2PStack.RunMachine(ASearch: TPeerSearch; ANow: UInt64);
+var
+  AIndex: Integer;
+  AAction: TConnectAction;
+  APath: TStablePeerPath;
+  AStrategy: TPathStrategy;
+  ARequest: TPunchRequest;
+  ATicket: TDirectoryTicket;
+  AStage: TConnectStage;
+begin
+  for AIndex := 1 to MAX_PEER_STEPS do
+  begin
+    AStage := ASearch.Stage;
+    AAction := ASearch.Step(ANow);
+    if (ASearch.Stage = cpRetry) and (AStage <> cpRetry) then
+      Log('connect.retry peer=' + GUIDToString(ASearch.PeerId) +
+        ' round=' + UIntToStr(ASearch.Round) + ' delay_ms=' + UIntToStr(ASearch.RetryAt - ANow),
+        ASearch.Wan.Candidate);
+    case AAction of
+      caWait:
+        begin
+          if ASearch.NextWake <> 0 then
+            FPathWork.AddOrSetValue(ASearch.PeerId, ASearch.NextWake);
+          Exit;
+        end;
+      caContinue: Continue;
+      caQuery:
+        begin
+          ATicket := ASearch.Ticket;
+          if Assigned(FOnDirectoryNeeded) then
+            FOnDirectoryNeeded(ATicket)
+          else
+            ASearch.Complete(ATicket, Default(TDiscoveryLookup), True);
+          Continue;
+        end;
+      caExpired:
+        begin
+          Log('connect.watchdog peer=' + GUIDToString(ASearch.PeerId), ASearch.Active.Endpoint);
+          FinishPath(ASearch, ANow);
+          Continue;
+        end;
+      caLan: APath := sppLan;
+      caWan: APath := sppWan;
+      caRelay: APath := sppRelay;
+      caPunch: APath := sppPunched;
+    else
+      Exit;
+    end;
+    ARequest := ASearch.Take(APath);
+    if CanTryPath(ASearch.PeerId, APath) then
+      for AStrategy in FPathStrategies do
+        if AStrategy.Path = APath then
+        begin
+          AStrategy.Start(ARequest, ANow);
+          Break;
+        end;
+  end;
+  FPathWork.AddOrSetValue(ASearch.PeerId, 0);
 end;
 
 {作用：推进各策略的端点发现。使用位置：通讯 Worker 的空闲查询轮次。
@@ -901,23 +945,13 @@ var
   ASearch: TPeerSearch;
 begin
   Result := pcpDiscoveringLan;
-  if FPeerSearches.TryGetValue(APeerId, ASearch) then
-    Result := ASearch.Phase;
-end;
-
-{作用：提交逐 Peer 的状态迁移。使用位置：通讯 Worker 处理路径与任务结果。
- 实现方法：同时更新状态和用于使旧异步结果失效的轮次。
- 写入时间：2026-12-18 23:12。}
-procedure TP2PStack.ChangePhase(const APeerId: TGUID; APhase: TPeerConnectionPhase;
-  AAdvanceRound: Boolean);
-var
-  ASearch: TPeerSearch;
-begin
-  FPeerSearches.TryGetValue(APeerId, ASearch);
-  ASearch.Phase := APhase;
-  if AAdvanceRound then
-    Inc(ASearch.Round);
-  FPeerSearches.AddOrSetValue(APeerId, ASearch);
+  if not FPeerSearches.TryGetValue(APeerId, ASearch) then
+    Exit;
+  case ASearch.Stage of
+    cpWaitWan: Result := pcpConnectingWan;
+    cpWaitRelay: Result := pcpConnectingRelay;
+    cpOnline: Result := ReadyPhase(ASearch.Primary);
+  end;
 end;
 
 {作用：结合实际出口与候选来源识别路径。使用位置：Stable 提交状态前。
@@ -959,78 +993,49 @@ var
   APeerId: TGUID;
   ASearch: TPeerSearch;
   APath: TStablePeerPath;
-  AKey: string;
-  AAttempt: THandshakeAttempt;
-  ACancelled: TArray<TPeerEndpoint>;
-  AEndpoint: TPeerEndpoint;
   AStrategy: TPathStrategy;
-  APreviousPhase: TPeerConnectionPhase;
   APathLost: Boolean;
+  AOld, ACurrent: TPathAttempt;
 begin
   if AStatus.Online and not AStatus.StableReady then
     Exit;
   APeerId := StringToGUID(AStatus.PeerId);
+  ASearch := Machine(APeerId);
   APath := sppNone;
   if AStatus.Online then
     APath := ClassifyPath(AStatus);
-  APathLost := False;
-  if not AStatus.Online then
-  begin
-    APreviousPhase := PeerPhase(APeerId);
-    for AStrategy in FPathStrategies do
-      if AStrategy.ReadyPhase = APreviousPhase then
-      begin
-        APathLost := True;
-        Break;
-      end;
-  end;
-  ChangePhase(APeerId, ReadyPhase(APath), (APath <> sppNone) or APathLost);
-  ASearch := FPeerSearches[APeerId];
+  APathLost := not AStatus.Online and (ASearch.Primary <> sppNone);
+  if (APath = sppNone) and not APathLost then
+    Exit;
+  AOld := ASearch.Active;
+  if AOld.Id <> 0 then
+    FAttemptOwners.Remove(AOld.Id);
+  ASearch.SelectPath(APath, APathLost);
+  if APathLost then
+    FRelayNode.ForgetDirect(AStatus.Endpoint);
   for AStrategy in FPathStrategies do
     if not FStableNode.HigherPeerPath(AStrategy.Path, APath) then
-    begin
       ASearch.Pending[AStrategy.Path] := Default(TPunchRequest);
-      ASearch.HoldUntil[AStrategy.Path] := 0;
-    end;
-  FPeerSearches[APeerId] := ASearch;
-  if APath <> sppNone then
-  begin
-    TMonitor.Enter(FFallback);
-    try
-      for AKey in FFallback.Keys.ToArray do
-      begin
-        AAttempt := FFallback[AKey];
-        if IsEqualGUID(AAttempt.Request.PeerId, APeerId) and
-          not FStableNode.HigherPeerPath(AAttempt.Path, APath) then
-        begin
-          ACancelled := ACancelled + [AAttempt.Endpoint];
-          FFallback.Remove(AKey);
-        end;
-      end;
-    finally
-      TMonitor.Exit(FFallback);
-    end;
-    for AEndpoint in ACancelled do
-      CancelCandidate(AEndpoint, AStatus.Endpoint);
-  end;
+  if (AOld.Id <> 0) and not SameRelayEndpoint(AOld.Endpoint, AStatus.Endpoint) and
+    FStableNode.CurrentAttempt(AOld.Endpoint, ACurrent) and (ACurrent.Id = AOld.Id) then
+    CancelCandidate(AOld.Endpoint, AStatus.Endpoint);
+  FPathWork.AddOrSetValue(APeerId, 0);
   for AStrategy in FPathStrategies do
     AStrategy.SelectionChanged(APeerId, APath, AStatus.Endpoint, APathLost);
-  FPathWork.AddOrSetValue(APeerId, 0);
 end;
 
-{作用：判断是否仍接受候选打洞邀请。使用位置：独立打洞报文入站。
- 实现方法：候选打洞须高于当前路径，已进入打洞端点握手时继续该次验证。
+{作用：核对允许互探的中继连接。使用位置：主动打洞及接收邀请。
+ 实现方法：只认当前已就绪的转发、原服务器和逻辑端点，交回本地连接代次。
  写入时间：2026-12-18 22:49。}
-function TP2PStack.MayAcceptPunch(const APeerId: TGUID): Boolean;
+function TP2PStack.MayAcceptPunch(const APeerId: TGUID; const AServer, ACandidate: TPeerEndpoint;
+  out AGeneration: UInt64): Boolean;
+var
+  AStatus: TStableConnectionStatus;
 begin
-  Result := CanTryPath(APeerId, sppPunched) and (PeerPhase(APeerId) <> pcpConnectingPunchedWan);
-end;
-
-{作用：识别已取消的跨线程回退。使用位置：通讯线程消费旧握手超时。
- 实现方法：比对请求进入队列前记录的选路轮次。写入时间：2026-12-18 22:49。}
-function TP2PStack.CurrentSearch(const ARequest: TPunchRequest): Boolean;
-begin
-  Result := ARequest.Round = SearchRound(ARequest.PeerId);
+  Result := (FStableNode.SelectedPath(GUIDToString(APeerId), AStatus) = sppRelay) and
+    SameRelayEndpoint(AStatus.Endpoint, ACandidate) and FRelayNode.IsRouteServer(ACandidate, AServer);
+  if Result then
+    AGeneration := AStatus.Generation;
 end;
 
 {作用：提供逐 Peer 的选路轮次。使用位置：目录结果和超时回退验证。
@@ -1046,27 +1051,15 @@ begin
 end;
 
 {作用：调度普通广域网直连。使用位置：缓存、目录或邻居给出 WAN 端点。
- 实现方法：等待当前 LAN 候选的有限时窗，并登记超时回退快照。
+ 实现方法：过滤已验证路径，在选定的本地套接字提交一次握手。
  写入时间：2026-12-18 22:49。}
 procedure TP2PStack.TWanPathStrategy.Start(const ARequest: TPunchRequest; ANow: UInt64);
 var
-  ASearch: TPeerSearch;
-  APending: TPunchRequest;
   AStatus: TStableConnectionStatus;
-  APath: TStablePeerPath;
   AConnection: IStableConnection;
 begin
-  APath := FStack.FStableNode.SelectedPath(GUIDToString(ARequest.PeerId), AStatus);
-  if not FStack.FStableNode.HigherPeerPath(sppWan, APath) then
-    Exit;
-  if APath = sppNone then
+  if FStack.FStableNode.SelectedPath(GUIDToString(ARequest.PeerId), AStatus) <> sppNone then
   begin
-    if not (FStack.PeerPhase(ARequest.PeerId) in [pcpDiscoveringLan, pcpConnectingWan]) then
-      Exit;
-  end
-  else
-  begin
-    // 新连接的端点索引不能占用当前连接的逻辑端点或已验证直收地址。
     if SameRelayEndpoint(AStatus.Endpoint, ARequest.Candidate) or
       FStack.FRelayNode.HasRelayBinding(ARequest.Candidate) then
       Exit;
@@ -1074,90 +1067,7 @@ begin
     if Assigned(AConnection) and AConnection.IsVerifiedSource(ARequest.Candidate) then
       Exit;
   end;
-  ASearch := Default(TPeerSearch);
-  FStack.FPeerSearches.TryGetValue(ARequest.PeerId, ASearch);
-  APending := ARequest;
-  APending.Round := ASearch.Round;
-  APending.Initial := False;
-  APending.Verified := Default(TPeerEndpoint);
-  if (ASearch.Wan.Candidate.Port <> 0) and
-    not SameRelayEndpoint(ASearch.Wan.Candidate, APending.Candidate) then
-    FStack.FStableNode.RemoveCandidateEndpoint(ASearch.Wan.Candidate);
-  if (ASearch.CachedWanPending.Port <> 0) and
-    not SameRelayEndpoint(ASearch.CachedWanPending, APending.Candidate) then
-    ASearch.CachedWanPending := Default(TPeerEndpoint);
-  ASearch.Wan := APending;
-  FStack.FPeerSearches.AddOrSetValue(ARequest.PeerId, ASearch);
-  if APath = sppNone then
-    FStack.ChangePhase(ARequest.PeerId, pcpConnectingWan);
-  if APending.LookupOnFailure or (APending.Server.Port <> 0) or
-    SameRelayEndpoint(ASearch.CachedWanPending, APending.Candidate) then
-    FStack.TrackHandshake(Path, APending.Candidate, APending);
-  FStack.Log('direct.candidate peer=' + GUIDToString(APending.PeerId), APending.Candidate);
-  FStack.FStableNode.AddCandidateEndpoint(APending.Candidate);
-end;
-
-{作用：在转发兜底前进行首轮打洞。使用位置：公网握手超时后。
- 实现方法：保持业务未建连状态，邀请沿现有中转控制流发出。
- 写入时间：2026-12-18 22:49。}
-procedure TP2PStack.TPunchPathStrategy.StartInitial(const ARequest: TPunchRequest; ANow: UInt64);
-var
-  ASearch: TPeerSearch;
-  APending: TPunchRequest;
-begin
-  if not FStack.CanTryPath(ARequest.PeerId, sppPunched) or
-    not (FStack.PeerPhase(ARequest.PeerId) in [pcpDiscoveringLan, pcpConnectingWan]) or
-    (FStack.PeerPath(ARequest.PeerId) <> sppNone) then
-    Exit;
-  if IsEqualGUID(ARequest.PeerId, TGUID.Empty) then
-    FStack.QueuePath(sppRelay, ARequest)
-  else
-  begin
-    ASearch := Default(TPeerSearch);
-    FStack.FPeerSearches.TryGetValue(ARequest.PeerId, ASearch);
-    APending := ARequest;
-    APending.Round := ASearch.Round;
-    APending.Initial := True;
-    ASearch.Wan := APending;
-    FStack.FPeerSearches.AddOrSetValue(ARequest.PeerId, ASearch);
-    FStack.ChangePhase(ARequest.PeerId, pcpPunchingWan);
-    FStack.FDiscovery.BeginInitialCheck(APending, ANow);
-  end;
-end;
-
-{作用：用首轮打洞结果推进建连。使用位置：寻址模块完成挑战验证或超时。
- 实现方法：成功后用实测地址做 Stable 握手，失败或该握手超时后启用原转发。
- 写入时间：2026-12-18 22:49。}
-procedure TP2PStack.TPunchPathStrategy.InitialResult(const ARequest: TPunchRequest);
-var
-  AKey: string;
-  ASearch: TPeerSearch;
-  APending: TPunchRequest;
-begin
-  if not FStack.MayAcceptPunch(ARequest.PeerId) or (FStack.PeerPath(ARequest.PeerId) <> sppNone) then
-    Exit;
-  if ARequest.Verified.Port = 0 then
-  begin
-    if FStack.CurrentSearch(ARequest) then
-      FStack.QueuePath(sppRelay, ARequest);
-    Exit;
-  end;
-  ASearch := Default(TPeerSearch);
-  FStack.FPeerSearches.TryGetValue(ARequest.PeerId, ASearch);
-  APending := ARequest;
-  APending.Round := ASearch.Round;
-  APending.Initial := True;
-  FStack.ChangePhase(ARequest.PeerId, pcpConnectingPunchedWan);
-  AKey := APending.Verified.IP + ':' + IntToStr(APending.Verified.Port);
-  FStack.FRelayNode.SelectDirectPeer(APending.Verified);
-  TMonitor.Enter(FStack.FFallback);
-  try
-    FStack.FVerifiedPunch.AddOrSetValue(AKey, True);
-  finally
-    TMonitor.Exit(FStack.FFallback);
-  end;
-  FStack.TrackHandshake(Path, APending.Verified, APending);
-  FStack.FStableNode.AddObservedCandidate(APending.Verified, APending.Server);
+  FStack.StartPath(Path, ARequest, ANow);
 end;
 
 {作用：为已就绪的转发 Connection 登记后续直连重试。
@@ -1167,8 +1077,9 @@ end;
 procedure TP2PStack.TrackRelayedPeer(const AStatus: TStableConnectionStatus);
 var
   ARequest: TPunchRequest;
+  ASearch: TPeerSearch;
 begin
-  if not CanTryPath(StringToGUID(AStatus.PeerId), sppPunched) then
+  if not AStatus.StableReady or (PeerPath(StringToGUID(AStatus.PeerId)) <> sppRelay) then
     Exit;
   ARequest := Default(TPunchRequest);
   if not FRelayNode.ReadRelayBinding(AStatus.Endpoint, ARequest.Server, ARequest.Source) then
@@ -1176,6 +1087,11 @@ begin
   ARequest.Candidate := AStatus.Endpoint;
   ARequest.PeerId := StringToGUID(AStatus.PeerId);
   ARequest.Generation := AStatus.Generation;
+  ARequest.RouteId := FRelayNode.RouteId(AStatus.Endpoint);
+  if FPeerSearches.TryGetValue(ARequest.PeerId, ASearch) and
+    SameRelayEndpoint(ASearch.Wan.Server, ARequest.Server) and
+    SameRelayEndpoint(ASearch.Wan.Candidate, ARequest.Candidate) then
+    ARequest.Alternates := ASearch.Wan.Alternates;
   QueuePath(sppPunched, ARequest);
 end;
 
@@ -1186,14 +1102,13 @@ begin
   TryDirectThenRelay(ASource, APeer, TGUID.Empty);
 end;
 
-{作用：向打洞模块移交已超时的直连候选。使用位置：通讯所有者轮询。
+{作用：处理握手结果并调度各目标的下一步。使用位置：通讯所有者轮询。
  实现方法：消费发送线程递交的请求并推进事务。写入时间：2026-11-29 01:00。}
 procedure TP2PStack.PumpHolePunch(ANow: UInt64);
 var
-  AAttempt: THandshakeAttempt;
-  AStrategy: TPathStrategy;
-  ABuffer: TList<THandshakeAttempt>;
-  AResults: TArray<THandshakeAttempt>;
+  ABuffer: TList<TPathEvent>;
+  AEvent: TPathEvent;
+  AResults: TArray<TPathEvent>;
 begin
   ABuffer := FHandshakeResults.LockList;
   try
@@ -1202,17 +1117,13 @@ begin
   finally
     FHandshakeResults.UnlockList;
   end;
-  for AAttempt in AResults do
-  begin
-    if not CurrentSearch(AAttempt.Request) or not CanTryPath(AAttempt.Request.PeerId, AAttempt.Path) then
-      Continue;
-    for AStrategy in FPathStrategies do
-      if AStrategy.Path = AAttempt.Path then
-      begin
-        AStrategy.HandshakeEnded(AAttempt.Request);
-        Break;
-      end;
-  end;
+  for AEvent in AResults do
+    try
+      HandlePathEvent(AEvent);
+    except
+      on AError: Exception do
+        Log('connect.event_error error=' + AError.ClassName, AEvent.Attempt.Endpoint);
+    end;
   RunPathCandidates(ANow);
   FDiscovery.Pump(ANow);
 end;
@@ -1228,6 +1139,9 @@ var
   ANow: UInt64;
 begin
   APath := FStableNode.SelectedPath(GUIDToString(APeerId), AStatus);
+  // 原端点的目录续查不改变打洞定时。只有新的实测地址才触发提前验证。
+  if (APath = sppRelay) and SameRelayEndpoint(AStatus.Endpoint, AEndpoint) then
+    Exit;
   if FStableNode.HigherPeerPath(sppWan, APath) then
     TrackCachedWan(APeerId, AEndpoint, False);
   if FStableNode.HigherPeerPath(sppPunched, APath) then
@@ -1273,28 +1187,8 @@ end;
 {作用：为指定请求启用转发。使用位置：直连握手未就绪。
  实现方法：保存该服务器看到的映射，并重试原逻辑候选。写入时间：2026-12-07 03:48。}
 procedure TP2PStack.TRelayPathStrategy.Start(const ARequest: TPunchRequest; ANow: UInt64);
-var
-  ASearch: TPeerSearch;
-  APending: TPunchRequest;
 begin
-  if not FStack.CanTryPath(ARequest.PeerId, sppRelay) then
-    Exit;
-  FStack.FPeerSearches.TryGetValue(ARequest.PeerId, ASearch);
-  ASearch.Wan := ARequest;
-  ASearch.Phase := pcpConnectingRelay;
-  FStack.FPeerSearches.AddOrSetValue(ARequest.PeerId, ASearch);
-  FStack.FRelayNode.SetRoute(ARequest.Server, ARequest.Source, ARequest.Candidate);
-  if not FStack.IsRelayed(ARequest.Candidate) then
-  begin
-    HandshakeEnded(ARequest);
-    Exit;
-  end;
-  APending := ARequest;
-  APending.Round := ASearch.Round;
-  FStack.TrackHandshake(Path, ARequest.Candidate, APending);
-  FStack.Log('relay.selected server=' + ARequest.Server.IP + ':' + IntToStr(ARequest.Server.Port),
-    ARequest.Candidate);
-  FStack.FStableNode.AddObservedCandidate(ARequest.Candidate, ARequest.Server);
+  FStack.StartPath(Path, ARequest, ANow);
 end;
 
 {作用：向独立寻址模块提供路径快照。使用位置：Worker 周期调度与验证。
@@ -1316,7 +1210,9 @@ begin
   AConnection := FStableNode.FindConnection(ARequest.Candidate);
   if not Assigned(AConnection) then
     Exit;
-  if not FRelayNode.IsRouteServer(ARequest.Candidate, ARequest.Server) then
+  Result.RouteId := FRelayNode.RouteId(ARequest.Candidate);
+  if ((ARequest.RouteId <> 0) and (Result.RouteId <> ARequest.RouteId)) or
+    not FRelayNode.IsRouteServer(ARequest.Candidate, ARequest.Server) then
   begin
     Result.Kind := dpkExpired;
     Exit;
@@ -1342,6 +1238,7 @@ var
   AStatus: TStableConnectionStatus;
   APath: TStablePeerPath;
   AKey: string;
+  ARouteId: UInt64;
 begin
   Result := False;
   APath := FStableNode.SelectedPath(GUIDToString(ARequest.PeerId), AStatus);
@@ -1350,24 +1247,30 @@ begin
     (AStatus.Generation <> AGeneration) or not SameRelayEndpoint(AStatus.Endpoint, ARequest.Candidate) then
     Exit;
   AConnection := FStableNode.FindConnection(ARequest.Candidate);
-  if not Assigned(AConnection) or not AConnection.StableReady or
+  ARouteId := FRelayNode.RouteId(ARequest.Candidate);
+  if ((ARequest.RouteId <> 0) and (ARequest.RouteId <> ARouteId)) or
+    not Assigned(AConnection) or not AConnection.StableReady or
     (AConnection.InboundId <> AGeneration) or
     not SameText(AConnection.PeerId, GUIDToString(ARequest.PeerId)) or
     not FRelayNode.IsRouteServer(ARequest.Candidate, ARequest.Server) or
-    not FStableNode.RegisterVerifiedSource(AConnection, AGeneration, ARequest.Verified) or
-    not FRelayNode.SwitchToDirect(ARequest.Candidate, ARequest.Verified) then
+    not FStableNode.RegisterVerifiedSource(AConnection, AGeneration, ARequest.Verified) then
     Exit;
+  if not FRelayNode.SwitchToDirect(ARequest.Candidate, ARequest.Verified, ARouteId) then
+  begin
+    FStableNode.RevokeVerifiedSource(AConnection, AGeneration, ARequest.Verified);
+    Exit;
+  end;
   if ARequest.DirectUntil = 0 then
     Log('punch.route_direct inbound=' + UIntToStr(AGeneration), ARequest.Verified);
   AKey := ARequest.Candidate.IP + ':' + IntToStr(ARequest.Candidate.Port);
-  TMonitor.Enter(FFallback);
+  TMonitor.Enter(FVerifiedPunch);
   try
     FVerifiedPunch.AddOrSetValue(AKey, True);
   finally
-    TMonitor.Exit(FFallback);
+    TMonitor.Exit(FVerifiedPunch);
   end;
   if ARequest.DirectUntil = 0 then
-    ChangePhase(ARequest.PeerId, pcpPunchedDirect, True);
+    Machine(ARequest.PeerId).SwitchRoute(sppPunched);
   Result := True;
 end;
 
@@ -1376,21 +1279,32 @@ end;
 procedure TP2PStack.RestoreDiscoveryRelay(const ARequest: TPunchRequest);
 var
   AStatus: TStableConnectionStatus;
+  AConnection: IStableConnection;
+  ARestored: Boolean;
 begin
   if (FStableNode.SelectedPath(GUIDToString(ARequest.PeerId), AStatus) <> sppPunched) or
     (AStatus.Generation <> ARequest.Generation) or
-    not SameRelayEndpoint(AStatus.Endpoint, ARequest.Candidate) or
-    not FRelayNode.IsRouteServer(ARequest.Candidate, ARequest.Server) then
+    not SameRelayEndpoint(AStatus.Endpoint, ARequest.Candidate) then
     Exit;
-  if not FRelayNode.RestoreRelay(ARequest.Candidate) then
+  AConnection := FStableNode.FindConnection(ARequest.Candidate);
+  if not Assigned(AConnection) or (AConnection.InboundId <> ARequest.Generation) then
     Exit;
-  TMonitor.Enter(FFallback);
+  ARestored := FRelayNode.IsRouteServer(ARequest.Candidate, ARequest.Server) and
+    FRelayNode.RestoreRelay(ARequest.Candidate, ARequest.RouteId);
+  FStableNode.RevokeVerifiedSource(AConnection, ARequest.Generation, ARequest.Verified);
+  TMonitor.Enter(FVerifiedPunch);
   try
     FVerifiedPunch.Remove(ARequest.Candidate.IP + ':' + IntToStr(ARequest.Candidate.Port));
   finally
-    TMonitor.Exit(FFallback);
+    TMonitor.Exit(FVerifiedPunch);
   end;
-  ChangePhase(ARequest.PeerId, pcpRelayed, True);
+  if not ARestored then
+  begin
+    Log('punch.relay_unavailable', ARequest.Candidate);
+    AConnection.CloseEpoch(ARequest.Generation, AStatus.RemoteGeneration);
+    Exit;
+  end;
+  Machine(ARequest.PeerId).SwitchRoute(sppRelay);
   Log('punch.relay_restored', ARequest.Candidate);
 end;
 
@@ -1414,51 +1328,160 @@ end;
  实现方法：在短锁内按实际端点查询。写入时间：2026-11-29 01:00。}
 function TP2PStack.IsHolePunched(const AEndpoint: P2P.Comm.Intf.TPeerEndpoint): Boolean;
 begin
-  TMonitor.Enter(FFallback);
+  TMonitor.Enter(FVerifiedPunch);
   try
     Result := FVerifiedPunch.ContainsKey(AEndpoint.IP + ':' + IntToStr(AEndpoint.Port));
   finally
-    TMonitor.Exit(FFallback);
+    TMonitor.Exit(FVerifiedPunch);
   end;
 end;
 
-{作用：切换或清理单个端点的转发状态。使用位置：Connection 生命周期通知。
- 实现方法：首次直连超时消费一次回退机会，转发超时则撤销候选和转发路由。
- 写入时间：2026-11-28 12:00。}
-procedure TP2PStack.ConnectionEnded(const AEndpoint: P2P.Comm.Intf.TPeerEndpoint;
-  AHandshakeTimeout: Boolean);
-var
-  ARequest: TPunchRequest;
-  AAttempt: THandshakeAttempt;
-  AKey: string;
-  APending: Boolean;
+{作用：接收握手归属变更和结束。使用位置：UDP 或 Stable 发送线程。
+ 实现方法：只追加值记录，不操作主路径和路由。写入时间：2026-12-31 20:14。}
+procedure TP2PStack.PostPathEvent(const AEvent: TPathEvent);
 begin
-  AKey := AEndpoint.IP + ':' + IntToStr(AEndpoint.Port);
-  TMonitor.Enter(FFallback);
-  try
-    APending := FFallback.TryGetValue(AKey, AAttempt);
-    if APending then
-      ARequest := AAttempt.Request;
-    FVerifiedPunch.Remove(AKey);
-    FFallback.Remove(AKey);
-  finally
-    TMonitor.Exit(FFallback);
-  end;
-  if FRelayNode.RemoveRoute(AEndpoint) then
+  FHandshakeResults.Add(AEvent);
+end;
+
+{作用：结算本次握手。使用位置：Worker 消费结束事件或独立期限到达。
+ 实现方法：按尝试编号和映射标识释放，失败后立即交给状态机。写入时间：2026-12-31 20:14。}
+procedure TP2PStack.FinishPath(ASearch: TPeerSearch; ANow: UInt64);
+var
+  ACurrent: TPathAttempt;
+  AServer: IStableConnection;
+  AValid: Boolean;
+begin
+  FAttemptOwners.Remove(ASearch.Active.Id);
+  if (ASearch.Active.RouteId <> 0) and
+    (not FStableNode.CurrentAttempt(ASearch.Active.Endpoint, ACurrent) or
+    (ACurrent.Id = ASearch.Active.Id)) then
+    FRelayNode.ReleaseRoute(ASearch.Active.Endpoint, ASearch.Active.RouteId);
+  AValid := True;
+  if ASearch.Wan.ServerGeneration <> 0 then
   begin
-    if AHandshakeTimeout then
-      Log('relay.handshake_timeout', AEndpoint)
+    AServer := FStableNode.FindConnection(ASearch.Wan.Server);
+    AValid := Assigned(AServer) and AServer.StableReady and
+      (AServer.InboundId = ASearch.Wan.ServerGeneration) and (ANow < ASearch.Wan.MappingUntil);
+  end;
+  ASearch.Finish(ANow, AValid);
+  FPathWork.AddOrSetValue(ASearch.PeerId, 0);
+end;
+
+{作用：关联路径执行器和当前的握手。使用位置：WAN 及转发首次提交。
+ 实现方法：绑定路由后立即发包，套接字或映射被拒绝时同步结算。写入时间：2026-12-31 20:14。}
+procedure TP2PStack.StartPath(APath: TStablePeerPath; const ARequest: TPunchRequest; ANow: UInt64);
+var
+  ASearch: TPeerSearch;
+  AAttempt, ACurrent: TPathAttempt;
+  AServer: IStableConnection;
+  ARouteId, APreviousRoute: UInt64;
+  AOwner: TGUID;
+  AAccepted: Boolean;
+begin
+  ASearch := Machine(ARequest.PeerId);
+  if ASearch.Active.Id <> 0 then
+    FAttemptOwners.Remove(ASearch.Active.Id);
+  ARouteId := 0;
+  APreviousRoute := FRelayNode.RouteId(ARequest.Candidate);
+  AAccepted := not (FStableNode.CurrentAttempt(ARequest.Candidate, ACurrent) and
+    FAttemptOwners.TryGetValue(ACurrent.Id, AOwner) and not IsEqualGUID(AOwner, ARequest.PeerId));
+  if AAccepted and (APath = sppRelay) then
+  begin
+    if ARequest.ServerGeneration <> 0 then
+    begin
+      AServer := FStableNode.FindConnection(ARequest.Server);
+      AAccepted := Assigned(AServer) and AServer.StableReady and
+        (AServer.InboundId = ARequest.ServerGeneration) and (ANow < ARequest.MappingUntil);
+    end;
+    if AAccepted then
+    begin
+      ARouteId := FRelayNode.BindRoute(ARequest.Server, ARequest.Source, ARequest.Candidate,
+        APreviousRoute);
+      AAccepted := (ARouteId <> 0) and FRelayNode.IsRouteServer(ARequest.Candidate, ARequest.Server)
+        and IsRelayed(ARequest.Candidate);
+    end;
+  end;
+  if AAccepted then
+    try
+      AAccepted := FStableNode.BeginPath(ARequest.Candidate, ARequest.Server, ARouteId, AAttempt);
+    except
+      on E: Exception do
+      begin
+        AAccepted := False;
+        Log('connect.submit_error peer=' + GUIDToString(ARequest.PeerId) +
+          ' error=' + E.ClassName, ARequest.Candidate);
+      end;
+    end;
+  if not AAccepted then
+  begin
+    if ARouteId <> APreviousRoute then
+      FRelayNode.ReleaseRoute(ARequest.Candidate, ARouteId);
+    ASearch.Started(APath, Default(TPathAttempt), ARequest, ANow);
+    FinishPath(ASearch, ANow);
+    Log('connect.rejected peer=' + GUIDToString(ARequest.PeerId), ARequest.Candidate);
+    Exit;
+  end;
+  ASearch.Started(APath, AAttempt, ARequest, ANow);
+  FAttemptOwners.AddOrSetValue(AAttempt.Id, ARequest.PeerId);
+  if APath = sppRelay then
+    Log('relay.selected server=' + ARequest.Server.IP + ':' + IntToStr(ARequest.Server.Port) +
+      ' attempt=' + UIntToStr(AAttempt.Id) + ' route=' + UIntToStr(ARouteId), ARequest.Candidate)
+  else
+    Log('direct.candidate peer=' + GUIDToString(ARequest.PeerId) +
+      ' attempt=' + UIntToStr(AAttempt.Id), ARequest.Candidate);
+end;
+
+{作用：防止迟到结束通知撤销新握手。使用位置：Worker 消费稳定传输事件。
+ 实现方法：先按尝试和目标匹配，入站转发只接管同一旧尝试，过期结果不能操作新路由。
+ 写入时间：2026-12-31 20:14。}
+procedure TP2PStack.HandlePathEvent(const AEvent: TPathEvent);
+var
+  AOwner: TGUID;
+  ASearch: TPeerSearch;
+  ACurrent: TPathAttempt;
+  AAttempt: TPathAttempt;
+  ARequest: TPunchRequest;
+  AKey: string;
+begin
+  AAttempt := AEvent.Attempt;
+  if AEvent.Kind = pekTransferred then
+  begin
+    if not FAttemptOwners.TryGetValue(AEvent.PreviousId, AOwner) or
+      not FPeerSearches.TryGetValue(AOwner, ASearch) or
+      (ASearch.Active.Id <> AEvent.PreviousId) or (AAttempt.RouteId = 0) then
+      Exit;
+    FAttemptOwners.Remove(AEvent.PreviousId);
+    ARequest := ASearch.Wan;
+    FRelayNode.ReadRelayBinding(AAttempt.Endpoint, ARequest.Server, ARequest.Source);
+    ASearch.Started(sppRelay, AAttempt, ARequest, GetTickCount64);
+    FAttemptOwners.AddOrSetValue(AAttempt.Id, AOwner);
+    FPathWork.AddOrSetValue(AOwner, 0);
+    Log('relay.accepted attempt=' + UIntToStr(AAttempt.Id) +
+      ' previous=' + UIntToStr(AEvent.PreviousId), AAttempt.Endpoint);
+    Exit;
+  end;
+  if not FStableNode.CurrentAttempt(AAttempt.Endpoint, ACurrent) or (ACurrent.Id = AAttempt.Id) then
+  begin
+    if FRelayNode.ReleaseRoute(AAttempt.Endpoint, AAttempt.RouteId) then
+    begin
+      AKey := AAttempt.Endpoint.IP + ':' + IntToStr(AAttempt.Endpoint.Port);
+      TMonitor.Enter(FVerifiedPunch);
+      try
+        FVerifiedPunch.Remove(AKey);
+      finally
+        TMonitor.Exit(FVerifiedPunch);
+      end;
+    end;
+  end;
+  if not FAttemptOwners.TryGetValue(AAttempt.Id, AOwner) or
+    not FPeerSearches.TryGetValue(AOwner, ASearch) or (ASearch.Active.Id <> AAttempt.Id) then
+    Exit;
+  if AEvent.Kind = pekTimeout then
+    if ASearch.ActivePath = sppRelay then
+      Log('relay.handshake_timeout attempt=' + UIntToStr(AAttempt.Id), AAttempt.Endpoint)
     else
-      Log('relay.closed', AEndpoint);
-    FStableNode.RemoveCandidateEndpoint(AEndpoint);
-  end;
-  if AHandshakeTimeout and APending then
-  begin
-    FStableNode.RemoveCandidateEndpoint(AEndpoint);
-    Log('direct.handshake_timeout peer=' + GUIDToString(ARequest.PeerId), AEndpoint);
-  end;
-  if APending then
-    FHandshakeResults.Add(AAttempt);
+      Log('direct.handshake_timeout peer=' + GUIDToString(AOwner), AAttempt.Endpoint);
+  FinishPath(ASearch, GetTickCount64);
 end;
 
 {作用：查询一个端点的转发状态。使用位置：应用生成状态快照。
@@ -1493,7 +1516,12 @@ end;
  实现方法：委托 Stable 关闭连接，重复调用保持安全。
  写入时间：2026-11-18 21:43。}
 procedure TP2PStack.ShutdownConnections;
+var
+  ASearch: TPeerSearch;
 begin
+  if Assigned(FPeerSearches) then
+    for ASearch in FPeerSearches.Values do
+      ASearch.Stop;
   if FStableNode <> nil then
     FStableNode.ShutdownConnectionPath;
 end;
@@ -1531,7 +1559,7 @@ begin
   FPeerSearches.Free;
   FHandshakeResults.Free;
   FVerifiedPunch.Free;
-  FFallback.Free;
+  FAttemptOwners.Free;
   FPool := nil;
   inherited Destroy;
 end;

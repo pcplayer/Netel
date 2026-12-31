@@ -23,6 +23,19 @@ type
   TStableConnectionEndedEvent = procedure(const AEndpoint: TPeerEndpoint;
     AHandshakeTimeout: Boolean) of object;
 
+  TPathEventKind = (pekTransferred, pekClosed, pekTimeout);
+  TPathAttempt = record
+    Endpoint: TPeerEndpoint;
+    SocketId: Cardinal;
+    Id, Generation, RouteId: UInt64;
+  end;
+  TPathEvent = record
+    Kind: TPathEventKind;
+    Attempt: TPathAttempt;
+    PreviousId: UInt64;
+  end;
+  TPathEventHandler = procedure(const AEvent: TPathEvent) of object;
+
   TConnectionDiagnosticKind = (cdTrace, cdDataSent, cdSendFailure
 {$IF DEFINED(STABLE_LOOPBACK_TRACE) AND DEFINED(STABLE_PACKET_TRACE)}
     , cdInboundTrace
@@ -68,10 +81,11 @@ type
       Nonce: TGUID;
       StartedAt: Int64;
       Answered: Boolean;
+      Waiter: TEvent;
       Result: TStableReachability;
     end;
     THandshakeStart = record
-      InboundId: UInt64;
+      Attempt: TPathAttempt;
       AtMilliseconds: Int64;
     end;
   private
@@ -138,8 +152,15 @@ type
     FClassifyPath: TStablePathClassifier;
     FPathRank: TStablePathRank;
     FOnConnectionEnded: TStableConnectionEndedEvent;
+    FOnPathEvent: TPathEventHandler;
     FOnTraceTag: TStableTraceTag;
     FOnDataSent: TStableDataSentEvent;
+    FNextAttempt: UInt64;
+    function BindAttempt(const AConnection: IStableConnection; ARouteId: UInt64;
+      out AAttempt: TPathAttempt): Boolean;
+    procedure ReportPathEnd(const AAttempt: TPathAttempt; ATimeout: Boolean);
+    function AcceptHandshakePath(const AConnection: IStableConnection; const AData: ICommData;
+      AKind: Byte): Boolean;
     function FindReceiveConnection(const AData: ICommData): IStableConnection;
     procedure RemoveVerifiedSources(const AConnection: IStableConnection);
     function GetSendInPin: ICommSender;
@@ -148,6 +169,8 @@ type
     function SelectSocketLocked(const AEndpoint: TPeerEndpoint; AWan: Boolean): Cardinal;
     function PathKey(const AEndpoint: TPeerEndpoint; AId: Cardinal): string;
     function EndpointKey(const AEndpoint: TPeerEndpoint): string;
+    function ReserveProbe(const AEndpoint: TPeerEndpoint; const AProbe: TStableProbe;
+      AWaiter: TEvent): Integer;
     procedure BeginProbe(const AConnection: IStableConnection);
     procedure AcceptProbe(const AData: ICommData);
     procedure SetReceiveOutPin(const APin: ICommReceiver);
@@ -205,6 +228,7 @@ type
     function GetPeer(const APeerId: string): IPeer;
     function CanSendPacket(const APeerId: string; APayloadSize: Integer): Boolean;
     function IsOnline(const APeerId: string): Boolean;
+    function ConfirmDirectPeer(const AConnection: IStableConnection): Boolean;
     function ReadReachability(const AEndpoint: TPeerEndpoint;
       out AValue: TStableReachability): Boolean;
     function SelectedPath(const APeerId: string; out AStatus: TStableConnectionStatus): TStablePeerPath;
@@ -219,6 +243,8 @@ type
     function Snapshot: TArray<TStableStats>;
     function WaitTime(AMaximum: Cardinal): Cardinal;
     function FindConnection(const AEndpoint: TPeerEndpoint): IStableConnection;
+    procedure RevokeVerifiedSource(const AConnection: IStableConnection;
+      AGeneration: UInt64; const ASource: TPeerEndpoint);
     function RegisterVerifiedSource(const AConnection: IStableConnection;
       AGeneration: UInt64; const ASource: TPeerEndpoint): Boolean;
     function EnsureConnectionForEndpoint(const AEndpoint: TPeerEndpoint;
@@ -246,6 +272,10 @@ type
     procedure SetDiscoveryCandidates(const AEndpoints: TArray<TPeerEndpoint>);
     procedure SetDiscoveryPort(APort: Word);
     procedure RemoveCandidateEndpoint(const AEndpoint: TPeerEndpoint);
+    property OnPathEvent: TPathEventHandler read FOnPathEvent write FOnPathEvent;
+    function BeginPath(const AEndpoint, AObserver: TPeerEndpoint; ARouteId: UInt64;
+      out AAttempt: TPathAttempt): Boolean;
+    function CurrentAttempt(const AEndpoint: TPeerEndpoint; out AAttempt: TPathAttempt): Boolean;
     property OnConnectionEnded: TStableConnectionEndedEvent write FOnConnectionEnded;
     function DispatchPendingBusiness(AMaxPackets: Integer): Boolean;
     procedure Send(const AData: ICommData);
@@ -289,6 +319,7 @@ const
   PENDING_BUSINESS_PUMP_BATCH_LIMIT = 64;
   HANDSHAKE_TIMEOUT_MS = 4000;
   PROBE_TIMEOUT_MS = 2000;
+  DIRECT_CONFIRM_MS = 900;
   REACHABLE_MS = 5000;
   PROBE_REPLIES_PER_SECOND = 256;
   CONNECTION_IDLE_TIMEOUT_MS = 4000;
@@ -899,6 +930,10 @@ begin
         end;
         if ANow - AConnection.GetLastReceivedAt >= AIdleTimeout then
         begin
+          var ACurrentAttempt: TPathAttempt;
+          if CurrentAttempt(AConnection.Endpoint, ACurrentAttempt) and
+            (ACurrentAttempt.Generation = AConnection.InboundId) then
+            ReportPathEnd(ACurrentAttempt, False);
           AConnection.RequestReset;
           if Assigned(FOnConnectionEnded) then
             FOnConnectionEnded(AConnection.Endpoint, False);
@@ -992,12 +1027,10 @@ var
   AEndpoint: TPeerEndpoint;
   AGeneration: UInt64;
   AProbe: TStableProbe;
-  ANow: Int64;
   I: Integer;
 begin
   AGeneration := AConnection.InboundId;
   AEndpoint := AConnection.Endpoint;
-  ANow := FClock();
   // 主动候选和待发队列共用同一个端点，避免每个 HELLO 重复发 PING。
   FStatusLock.Enter;
   try
@@ -1008,28 +1041,92 @@ begin
     FStatusLock.Leave;
   end;
   AProbe := TStableProbe.Create(spPing, AGeneration);
-  if IsEqualGUID(AProbe.Nonce, TGUID.Empty) then
+  if ReserveProbe(AEndpoint, AProbe, nil) < 0 then
     Exit;
-  FStatusLock.Enter;
-  try
-    for I := Low(FProbes) to High(FProbes) do
-      if FProbes[I].Generation = AGeneration then
-        Exit;
-    I := FProbeCursor;
-    if (FProbes[I].Generation <> 0) and (ANow - FProbes[I].StartedAt < PROBE_TIMEOUT_MS) then
-      Exit;
-    FProbeCursor := (I + 1) mod Length(FProbes);
-    FProbes[I] := Default(TProbeSlot);
-    FProbes[I].Endpoint := AEndpoint;
-    FProbes[I].Generation := AGeneration;
-    FProbes[I].Nonce := AProbe.Nonce;
-    FProbes[I].StartedAt := ANow;
-  finally
-    FStatusLock.Leave;
-  end;
   AProbe.Send(FPool, FSendOutPin, AEndpoint, AConnection.LocalSocketId);
   QueueConnectionTrace('', Format('connection.probe action=ping endpoint=%s:%d local_id=%s',
     [AEndpoint.IP, AEndpoint.Port, UIntToStr(AGeneration)]));
+end;
+
+{作用：为一次 PING 分配有界应答槽。使用位置：初次握手和按需核对直收路径。
+ 实现方法：状态锁保护随机数及等待事件。定时握手按代次去重，主动复核独立匹配。
+ 写入时间：2026-12-31 16:30。}
+function TStableTransport.ReserveProbe(const AEndpoint: TPeerEndpoint; const AProbe: TStableProbe;
+  AWaiter: TEvent): Integer;
+var
+  ANow: Int64;
+  AIndex: Integer;
+begin
+  Result := -1;
+  if IsEqualGUID(AProbe.Nonce, TGUID.Empty) then
+    Exit;
+  ANow := FClock();
+  FStatusLock.Enter;
+  try
+    if not Assigned(AWaiter) then
+      for AIndex := Low(FProbes) to High(FProbes) do
+        if FProbes[AIndex].Generation = AProbe.Header.Target then
+          Exit;
+    AIndex := FProbeCursor;
+    if Assigned(FProbes[AIndex].Waiter) or ((FProbes[AIndex].Generation <> 0) and
+      (ANow - FProbes[AIndex].StartedAt < PROBE_TIMEOUT_MS)) then
+      Exit;
+    FProbeCursor := (AIndex + 1) mod Length(FProbes);
+    FProbes[AIndex] := Default(TProbeSlot);
+    FProbes[AIndex].Endpoint := AEndpoint;
+    FProbes[AIndex].Generation := AProbe.Header.Target;
+    FProbes[AIndex].Nonce := AProbe.Nonce;
+    FProbes[AIndex].StartedAt := ANow;
+    FProbes[AIndex].Waiter := AWaiter;
+    Result := AIndex;
+  finally
+    FStatusLock.Leave;
+  end;
+end;
+
+{作用：即时复核当前代次的直接 UDP 往返。使用位置：目录 RPC 工作线程。
+ 实现方法：独立随机数排除先前握手的回应。只在请求线程限时等待接收线程，
+ 状态锁内摘除事件后再释放。收发、关闭和心跳均不等待本次查询。
+ 写入时间：2026-12-31 16:30。}
+function TStableTransport.ConfirmDirectPeer(const AConnection: IStableConnection): Boolean;
+var
+  AEndpoint: TPeerEndpoint;
+  AProbe: TStableProbe;
+  AReply: TStableReachability;
+  AWaiter: TEvent;
+  AIndex: Integer;
+begin
+  Result := False;
+  if not Assigned(AConnection) or not AConnection.StableReady or not Assigned(FSendOutPin) then
+    Exit;
+  AEndpoint := AConnection.Endpoint;
+  AProbe := TStableProbe.Create(spPing, AConnection.InboundId);
+  AWaiter := TEvent.Create;
+  try
+    AIndex := ReserveProbe(AEndpoint, AProbe, AWaiter);
+    if AIndex < 0 then
+      Exit;
+    try
+      AProbe.Send(FPool, FSendOutPin, AEndpoint, AConnection.LocalSocketId);
+      if AWaiter.WaitFor(DIRECT_CONFIRM_MS) <> wrSignaled then
+        Exit;
+    finally
+      FStatusLock.Enter;
+      try
+        AReply := FProbes[AIndex].Result;
+        FProbes[AIndex] := Default(TProbeSlot);
+      finally
+        FStatusLock.Leave;
+      end;
+    end;
+    Result := not AReply.ViaRelay and (AReply.RoundTripMs < DIRECT_CONFIRM_MS) and
+      (FindConnection(AEndpoint) = AConnection) and AConnection.StableReady and
+      SameText(GUIDToString(AReply.PeerId), AConnection.PeerId) and
+      SameText(GUIDToString(AReply.BootId), AConnection.RemoteBoot) and
+      (AConnection.InboundId = AProbe.Header.Target);
+  finally
+    AWaiter.Free;
+  end;
 end;
 
 {作用：处理握手前控制命令。使用位置：AcceptNetworkData 在创建连接之前。
@@ -1090,12 +1187,13 @@ begin
   FStatusLock.Enter;
   try
     for I := Low(FProbes) to High(FProbes) do
-      if FProbes[I].Generation = AProbe.Header.Target then
+      if (FProbes[I].Generation = AProbe.Header.Target) and
+        IsEqualGUID(FProbes[I].Nonce, AProbe.Nonce) then
       begin
         AElapsed := ANow - FProbes[I].StartedAt;
         if FProbes[I].Answered or (AElapsed < 0) or (AElapsed >= PROBE_TIMEOUT_MS) or
           (FProbes[I].Endpoint.IP <> AEndpoint.IP) or (FProbes[I].Endpoint.Port <> AEndpoint.Port) or
-          not IsEqualGUID(FProbes[I].Nonce, AProbe.Nonce) then
+          (Assigned(FProbes[I].Waiter) and AViaRelay) then
           Exit;
         FProbes[I].Result.PeerId := AProbe.PeerId;
         FProbes[I].Result.BootId := AProbe.BootId;
@@ -1103,6 +1201,8 @@ begin
         FProbes[I].Result.RoundTripMs := AElapsed;
         FProbes[I].Result.ViaRelay := AViaRelay;
         FProbes[I].Answered := True;
+        if Assigned(FProbes[I].Waiter) then
+          FProbes[I].Waiter.SetEvent;
         AMatched := True;
         Break;
       end;
@@ -1137,7 +1237,8 @@ begin
   FStatusLock.Enter;
   try
     for I := Low(FProbes) to High(FProbes) do
-      if (FProbes[I].Generation = AGeneration) and FProbes[I].Answered and
+      if (FProbes[I].Generation = AGeneration) and not Assigned(FProbes[I].Waiter) and
+        FProbes[I].Answered and
         (FProbes[I].Endpoint.IP = AEndpoint.IP) and (FProbes[I].Endpoint.Port = AEndpoint.Port) and
         (ANow >= FProbes[I].Result.ReceivedAt) and
         (ANow - FProbes[I].Result.ReceivedAt < REACHABLE_MS) then
@@ -1357,6 +1458,28 @@ begin
   end;
 end;
 
+{作用：撤销本次直收别名。使用位置：出口切换失败或原地恢复转发。
+ 实现方法：只移除同一连接、套接字、来源及代次的登记。写入时间：2026-12-31 20:38。}
+procedure TStableTransport.RevokeVerifiedSource(const AConnection: IStableConnection;
+  AGeneration: UInt64; const ASource: TPeerEndpoint);
+var
+  AKey: string;
+  AOwner: IStableConnection;
+begin
+  if not Assigned(AConnection) then
+    Exit;
+  AKey := PathKey(ASource, AConnection.LocalSocketId);
+  FConnections.Lock;
+  try
+    if FDirectConnections.TryGetValue(AKey, AOwner) and (AOwner = AConnection) and
+      AConnection.IsVerifiedSource(ASource) and
+      AConnection.UseVerifiedSource(AGeneration, Default(TPeerEndpoint)) then
+      FDirectConnections.Remove(AKey);
+  finally
+    FConnections.Unlock;
+  end;
+end;
+
 {作用：取得来源端点唯一的 Connection。
  使用位置：Stable 网络接收分派及独立诊断。
  实现方法：先查现有列表，缺失时从工厂借出；锁内复查以避免重复创建。
@@ -1430,7 +1553,10 @@ begin
     QueueConnectionDataSent);
   AKey := EndpointKey(AEndpoint);
   APathKey := PathKey(AEndpoint, AId);
-  AStarted.InboundId := AConnection.InboundId;
+  AStarted := Default(THandshakeStart);
+  AStarted.Attempt.Endpoint := AEndpoint;
+  AStarted.Attempt.SocketId := AId;
+  AStarted.Attempt.Generation := AConnection.InboundId;
   AStarted.AtMilliseconds := FClock();
   // 保留锁：端点查重、接口列表加入和握手期限登记必须一致，避免并发创建重复连接；构造和接线在锁外。
   FConnections.Lock;
@@ -1446,6 +1572,8 @@ begin
       FConnections.Add(AConnection);
       FConnectionsByEndpoint.Add(AKey, AConnection);
       FConnectionsByPath.Add(APathKey, AConnection);
+      Inc(FNextAttempt);
+      AStarted.Attempt.Id := FNextAttempt;
       FHandshakeStarted.AddOrSetValue(APathKey, AStarted);
       Result := AConnection;
     end;
@@ -1760,19 +1888,157 @@ begin
   FreeAndNil(FSendThread);
 end;
 
-{作用：为新中继和打洞连接沿用观测出口。使用位置：Stack 发布已查到的路径时。
-  实现方法：先按观察服务器的实际连接固定端口，既有路径仍优先。写入时间：2026-12-29 11:31。}
-procedure TStableTransport.AddObservedCandidate(const AEndpoint, AObserver: TPeerEndpoint);
+{作用：读取端点当前握手的归属。使用位置：关闭、超时及旧结果校验。
+ 实现方法：在连接索引锁内复制不可变标识。写入时间：2026-12-31 20:07。}
+function TStableTransport.CurrentAttempt(const AEndpoint: TPeerEndpoint;
+  out AAttempt: TPathAttempt): Boolean;
 var
   AConnection: IStableConnection;
+  AStart: THandshakeStart;
 begin
+  AAttempt := Default(TPathAttempt);
+  FConnections.Lock;
+  try
+    Result := FConnectionsByEndpoint.TryGetValue(EndpointKey(AEndpoint), AConnection) and
+      FHandshakeStarted.TryGetValue(PathKey(AEndpoint, AConnection.LocalSocketId), AStart);
+    if Result then
+      AAttempt := AStart.Attempt;
+  finally
+    FConnections.Unlock;
+  end;
+end;
+
+{作用：认领当前握手并在直连交给转发时重计期限。使用位置：主动提交及被动收包。
+ 实现方法：与过期摘除使用同一把锁，重复 HELLO 沿用原期限，锁外发布交接。
+ 写入时间：2026-12-31 20:07。}
+function TStableTransport.BindAttempt(const AConnection: IStableConnection; ARouteId: UInt64;
+  out AAttempt: TPathAttempt): Boolean;
+var
+  AKey: string;
+  AStart: THandshakeStart;
+  AIndexed: IStableConnection;
+  AEvent: TPathEvent;
+  ANow: Int64;
+begin
+  Result := False;
+  AAttempt := Default(TPathAttempt);
+  if not Assigned(AConnection) then
+    Exit;
+  AEvent := Default(TPathEvent);
+  AKey := PathKey(AConnection.Endpoint, AConnection.LocalSocketId);
+  ANow := FClock();
+  FConnections.Lock;
+  try
+    if not FConnectionsByPath.TryGetValue(AKey, AIndexed) or (AIndexed <> AConnection) or
+      not FHandshakeStarted.TryGetValue(AKey, AStart) or (AConnection.State = scClosed) then
+      Exit;
+    if (AStart.Attempt.Generation <> AConnection.InboundId) or
+      ((ARouteId <> 0) and (AStart.Attempt.RouteId <> ARouteId) and not AConnection.StableReady) then
+    begin
+      AEvent.PreviousId := AStart.Attempt.Id;
+      Inc(FNextAttempt);
+      AStart.Attempt.Id := FNextAttempt;
+      AStart.Attempt.Generation := AConnection.InboundId;
+      AStart.Attempt.RouteId := ARouteId;
+      AStart.AtMilliseconds := ANow;
+      FHandshakeStarted[AKey] := AStart;
+    end;
+    AAttempt := AStart.Attempt;
+    Result := AAttempt.RouteId = ARouteId;
+  finally
+    FConnections.Unlock;
+  end;
+  if (AEvent.PreviousId <> 0) and Assigned(FOnPathEvent) then
+  begin
+    AEvent.Kind := pekTransferred;
+    AEvent.Attempt := AAttempt;
+    FOnPathEvent(AEvent);
+  end;
+end;
+
+{作用：按实际来路核对握手。使用位置：Stable 将握手交给 Connection 前。
+ 实现方法：转发 HELLO 先认领，转发建连期间不接受旧直连 ACK 作为完成凭据。
+ 写入时间：2026-12-31 20:07。}
+function TStableTransport.AcceptHandshakePath(const AConnection: IStableConnection;
+  const AData: ICommData; AKind: Byte): Boolean;
+var
+  AAttempt: TPathAttempt;
+begin
+  Result := True;
+  if AConnection.StableReady then
+    Exit;
+  if AData.Context.ViaRelay and (AData.Context.RelayRouteId <> 0) and (AKind = HelloPacket) then
+    Exit(BindAttempt(AConnection, AData.Context.RelayRouteId, AAttempt));
+  if not AData.Context.ViaRelay and (AKind in [HelloAckPacket, StableHelloAckPacket]) and
+    CurrentAttempt(AData.Endpoint, AAttempt) and (AAttempt.RouteId <> 0) and
+    (AAttempt.Generation = AConnection.InboundId) then
+    Result := False;
+end;
+
+{作用：上报结束的具体握手。使用位置：发送线程摘除或空闲重置。
+ 实现方法：在连接锁外只交付值记录。写入时间：2026-12-31 20:07。}
+procedure TStableTransport.ReportPathEnd(const AAttempt: TPathAttempt; ATimeout: Boolean);
+var
+  AEvent: TPathEvent;
+begin
+  if not Assigned(FOnPathEvent) then
+    Exit;
+  AEvent := Default(TPathEvent);
+  AEvent.Attempt := AAttempt;
+  if ATimeout then
+    AEvent.Kind := pekTimeout
+  else
+    AEvent.Kind := pekClosed;
+  FOnPathEvent(AEvent);
+end;
+
+{作用：提交带归属的握手。使用位置：逐 Peer 直连与转发策略。
+ 实现方法：复用观察套接字，登记成功后发包，无法使用原套接字时明确返回失败。
+ 写入时间：2026-12-31 20:07。}
+function TStableTransport.BeginPath(const AEndpoint, AObserver: TPeerEndpoint; ARouteId: UInt64;
+  out AAttempt: TPathAttempt): Boolean;
+var
+  ASocketId: Cardinal;
+  AConnection, AServer: IStableConnection;
+begin
+  ASocketId := 0;
   if AObserver.Port <> 0 then
   begin
-    AConnection := FindConnection(AObserver);
-    if Assigned(AConnection) and (AConnection.State = scReady) then
-      EnsureConnectionForEndpoint(AEndpoint, AConnection.LocalSocketId);
+    AServer := FindConnection(AObserver);
+    if Assigned(AServer) and AServer.StableReady then
+      ASocketId := AServer.LocalSocketId;
   end;
+  AConnection := EnsureConnectionForEndpoint(AEndpoint, ASocketId);
+  Result := BindAttempt(AConnection, ARouteId, AAttempt);
+  if Result and not AConnection.StableReady then
+  begin
+    BeginProbe(AConnection);
+    AConnection.SendHello;
+  end;
+end;
+
+{作用：为新中继连接沿用观测出口。使用位置：Stack 发布已查到的路径时。
+ 实现方法：优先固定观察服务器的实际端口。转发初次握手立即提交，后续仍按原节奏重试。
+ 写入时间：2026-12-29 11:31。}
+procedure TStableTransport.AddObservedCandidate(const AEndpoint, AObserver: TPeerEndpoint);
+var
+  AConnection, AServer: IStableConnection;
+  ASocketId: Cardinal;
+begin
+  ASocketId := 0;
+  if AObserver.Port <> 0 then
+  begin
+    AServer := FindConnection(AObserver);
+    if Assigned(AServer) and (AServer.State = scReady) then
+      ASocketId := AServer.LocalSocketId;
+  end;
+  AConnection := EnsureConnectionForEndpoint(AEndpoint, ASocketId);
   AddCandidateEndpoint(AEndpoint);
+  if Assigned(AConnection) and (AConnection.State = scHandshaking) then
+  begin
+    BeginProbe(AConnection);
+    AConnection.SendHello;
+  end;
 end;
 
 {作用：登记需要主动建立连接的候选 UDP 端点。
@@ -2115,6 +2381,11 @@ begin
     if not Assigned(AConnection) then
       Exit;
   end;
+  if (ACount >= SizeOf(TConnectionHeader) + SizeOf(THandshakeHeader)) and
+    (ABytes[AOffset] = ProtocolVersion) and (ABytes[AOffset + 1] in
+    [HelloPacket, StableHelloPacket, HelloAckPacket, StableHelloAckPacket]) and
+    not AcceptHandshakePath(AConnection, AData, ABytes[AOffset + 1]) then
+    Exit;
 {$IFDEF STABLE_LOOPBACK_TRACE}
   AFound := TStopwatch.GetTimeStamp;
 {$ENDIF}
@@ -2199,6 +2470,9 @@ begin
         AConnection := AConnections[AIndex];
         // 调用另一个模块的公开方法前不持本层列表锁。
         AState := AConnection.State;
+        // 普通 ACK 可先把 State 置为 scReady，可靠路径仍须在原期限内收到 Stable ACK。
+        if (AState = scReady) and not AConnection.StableReady then
+          AState := scHandshaking;
         if not (AState in [scClosed, scHandshaking]) then
           Continue;
         AEndpoint := AConnection.Endpoint;
@@ -2212,15 +2486,19 @@ begin
           if not FConnectionsByPath.TryGetValue(AKey, AIndexed) or
             (AIndexed <> AConnection) then
             Continue;
-          AStarted := Default(THandshakeStart);
+          if not FHandshakeStarted.TryGetValue(AKey, AStarted) or
+            (AConnection.InboundId <> AInboundId) or
+            ((AState = scHandshaking) and AConnection.StableReady) then
+            Continue;
           if AState = scHandshaking then
           begin
-            if not FHandshakeStarted.TryGetValue(AKey, AStarted) then
-              Continue;
             // 同端点的连接对象跨代保留，新编号从本轮重新计时。
-            if AStarted.InboundId <> AInboundId then
+            if AStarted.Attempt.Generation <> AInboundId then
             begin
-              AStarted.InboundId := AInboundId;
+              Inc(FNextAttempt);
+              AStarted.Attempt.Id := FNextAttempt;
+              AStarted.Attempt.Generation := AInboundId;
+              AStarted.Attempt.RouteId := 0;
               AStarted.AtMilliseconds := ANow;
               FHandshakeStarted[AKey] := AStarted;
               Continue;
@@ -2257,9 +2535,10 @@ begin
         if AEntry.TimedOut and Assigned(FOnHandshakeReject) then
           QueueConnectionTrace(AConnection.PeerId, Format(
             'connection.handshake_timeout endpoint=%s:%d local_id=%s budget_ms=%d elapsed_ms=%d',
-            [AEndpoint.IP, AEndpoint.Port, UIntToStr(AEntry.Started.InboundId), ATimeout,
+            [AEndpoint.IP, AEndpoint.Port, UIntToStr(AEntry.Started.Attempt.Generation), ATimeout,
              ANow - AEntry.Started.AtMilliseconds]));
         AConnection.Close;
+        ReportPathEnd(AEntry.Started.Attempt, AEntry.TimedOut);
         if not AEntry.Superseded and Assigned(FOnConnectionEnded) then
           FOnConnectionEnded(AEndpoint, AEntry.TimedOut);
       end;

@@ -350,7 +350,7 @@ const
   STAGE_CAPTIONS: array[TPeerConnectionStage] of string = (
     '局域网广播', '局域网探测', '广域网探测', '等待连接服务节点',
     '从服务节点读取对方广域网 IP/PORT', '从局域网好友读取对方广域网 IP/PORT',
-    '发起打洞', '收到打洞通知', '等待连接握手确认');
+    '发起打洞', '收到打洞通知', '等待连接握手确认', '正在建立转发连接', '等待重试');
 var
   AStage: TPeerConnectionStage;
 begin
@@ -3047,6 +3047,8 @@ begin
       if ALink.Stages <> [] then
         AStatus := AStatus + ' · ' + PeerConnectionStageCaption(ALink.Stages);
     end
+    else if (pcsRetry in ALink.Stages) and (ALink.RetrySeconds > 0) then
+      AStatus := Format('离线 · %d 秒后重试', [ALink.RetrySeconds])
     else if ALink.Stages <> [] then
       AStatus := PeerConnectionStageCaption(ALink.Stages)
     else if ALink.Kind = plDetecting then

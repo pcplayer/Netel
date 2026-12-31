@@ -143,7 +143,11 @@ function InetPtonW(AFamily: Integer; AText: PWideChar; AAddress: Pointer): Integ
 
 const
   MaxIPv4UdpPayload = 65507;
+{$IFDEF NETEL_LOOPBACK_TEST}
+  UDP_IPV4_WILDCARD = '127.0.0.1';
+{$ELSE}
   UDP_IPV4_WILDCARD = '0.0.0.0';
+{$ENDIF}
   UDP_RECEIVE_BUFFER_TARGET_BYTES = 4 * 1024 * 1024;
   UDP_SEND_IDLE_MS = 10;
   UDP_SEND_BATCH_SIZE = 256;
