@@ -362,10 +362,6 @@
         </DCCReference>
         <DCCReference Include="UI\Netel.GroupChecklist.pas"/>
         <DCCReference Include="Netel.AccountProof.pas"/>
-        <None Include="Netel.AccountChat.inc"/>
-        <None Include="Netel.AccountInvite.inc"/>
-        <None Include="Netel.AccountRecovery.inc"/>
-        <None Include="Netel.AccountGroup.inc"/>
         <DCCReference Include="UI\Netel.AccountFrame.pas">
             <Form>NetelAccountFrame</Form>
             <DesignClass>TFrame</DesignClass>
