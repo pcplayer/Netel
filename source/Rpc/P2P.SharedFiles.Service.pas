@@ -19,14 +19,16 @@ type
     FShares: TLocalShares;
     FPeerId: string;
     FRpcProof: UInt64;
-    FVerifiedFriend: Boolean;
+    FUpdateFriend: Boolean;
     FVersion: string;
+    FAccess: TShareAccess;
     FQueue: TQueueSharedDownload;
   public
     constructor Create(const AShares: TLocalShares; const APeerId: string;
-      ARpcProof: UInt64; AVerifiedFriend: Boolean; const AQueue: TQueueSharedDownload; const AVersion: string = '');
-    class function FindAllowed(const AShares: TLocalShares; const APeerId, AShareId: string;
-      AVerifiedFriend: Boolean; out AShare: TLocalShare): Boolean; static;
+      ARpcProof: UInt64; const AAccess: TShareAccess; AUpdateFriend: Boolean;
+      const AQueue: TQueueSharedDownload; const AVersion: string = '');
+    class function FindAllowed(const AShares: TLocalShares; const AShareId: string;
+      const AAccess: TShareAccess; out AShare: TLocalShare): Boolean; static;
     function GetLatestVersion: string;
     function RequestUpdate(const ADigest, ATransferId: string): Boolean;
     function SharedFolders(AOffset: Integer): TSharedEntries;
@@ -44,25 +46,26 @@ uses
 {作用：创建本次 RPC 专用服务。使用位置：RPC 池工厂。
  实现方法：保存只读快照、会话来源和下载队列入口。写入时间：2026-12-01 10:00。}
 constructor TSharedFilesService.Create(const AShares: TLocalShares; const APeerId: string;
-  ARpcProof: UInt64; AVerifiedFriend: Boolean; const AQueue: TQueueSharedDownload; const AVersion: string = '');
+  ARpcProof: UInt64; const AAccess: TShareAccess; AUpdateFriend: Boolean;
+      const AQueue: TQueueSharedDownload; const AVersion: string = '');
 begin
   inherited Create;
   FShares := AShares;
   FPeerId := APeerId;
   FRpcProof := ARpcProof;
-  FVerifiedFriend := AVerifiedFriend;
+  FUpdateFriend := AUpdateFriend;
   FQueue := AQueue;
   FVersion := AVersion;
+  FAccess := AAccess;
 end;
 
-{作用：定位来源 Peer 有权访问的共享。使用位置：列表、请求和任务提交。
- 实现方法：按共享范围判定是否需要验签、好友关系及 GUID 名单。}
+{作用：定位来访者可访问的目录。使用位置：列表、下载和续传。
+ 实现方法：仅接受公开、有效好友账号及其授权组交集。写入时间：2026-12-30 01:25。}
 class function TSharedFilesService.FindAllowed(const AShares: TLocalShares;
-  const APeerId, AShareId: string; AVerifiedFriend: Boolean;
-  out AShare: TLocalShare): Boolean;
+  const AShareId: string; const AAccess: TShareAccess; out AShare: TLocalShare): Boolean;
 var
   AItem: TLocalShare;
-  AAllowed: string;
+  AAllowed, AGroup: string;
 begin
   Result := False;
   for AItem in AShares do
@@ -72,12 +75,13 @@ begin
     AShare := AItem;
     case AItem.Scope of
       ssPublic: Exit(True);
-      ssFriends: Exit(AVerifiedFriend);
-      ssLegacy, ssSelectedFriends:
-        if (AItem.Scope = ssLegacy) or AVerifiedFriend then
-          for AAllowed in AItem.Peers do
-            if SameText(AAllowed, APeerId) then
-              Exit(True);
+      ssFriends: Exit(AAccess.FriendAccount);
+      ssAccessGroups:
+        if AAccess.FriendAccount then
+          for AAllowed in AItem.GroupIds do
+            for AGroup in AAccess.Groups do
+              if AGroup = AAllowed then
+                Exit(True);
     end;
     Exit;
   end;
@@ -94,7 +98,7 @@ begin
   if AOffset < 0 then
     Exit;
   for AItem in FShares do
-    if FindAllowed([AItem], FPeerId, AItem.Id, FVerifiedFriend, AShare) then
+    if FindAllowed([AItem], AItem.Id, FAccess, AShare) then
     begin
       if AOffset > 0 then
       begin
@@ -125,7 +129,7 @@ var
 begin
   AEntries := nil;
   Result := False;
-  if (AOffset < 0) or not FindAllowed(FShares, FPeerId, AShareId, FVerifiedFriend, AShare) then
+  if (AOffset < 0) or not FindAllowed(FShares, AShareId, FAccess, AShare) then
     Exit;
   try
     AGuard := TSharedFilePath.Create(AShare.Folder);
@@ -191,7 +195,7 @@ var
 begin
   Result := False;
   if not ValidId(ATransferId) or not TSharedFilePath.ValidName(AName) or
-    not FindAllowed(FShares, FPeerId, AShareId, FVerifiedFriend, AShare) then
+    not FindAllowed(FShares, AShareId, FAccess, AShare) then
     Exit;
   try
     AGuard := TSharedFilePath.Create(AShare.Folder, AName);
@@ -220,7 +224,7 @@ var
   ATicket: string;
 begin
   Result := '';
-  if not FVerifiedFriend or (FRpcProof = 0) or (FVersion = '') then
+  if not FUpdateFriend or (FRpcProof = 0) or (FVersion = '') then
     Exit;
   Result := FVersion + ';' + IntToStr(NETEL_BUILD_NUMBER) + ';';
   ATicket := CachedTicket;
@@ -238,7 +242,7 @@ var
   APackage: TUpdatePackage;
 begin
   Result := False;
-  if not FVerifiedFriend or (FRpcProof = 0) or not ValidId(ATransferId) or (FVersion = '') then
+  if not FUpdateFriend or (FRpcProof = 0) or not ValidId(ATransferId) or (FVersion = '') then
     Exit;
   APackage := TUpdatePackage.Parse(CachedTicket, 0);
   if APackage.Digest <> ADigest then

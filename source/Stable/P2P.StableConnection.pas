@@ -45,6 +45,7 @@ type
     Peer: IPeer;
     StableReady: Boolean;
     DirectHandshakeConfirmed: Boolean;
+    ViaRelay: Boolean;
     VerifiedSource: TPeerEndpoint;
     VerifiedGeneration: UInt64;
     SendOutPin: ICommSender;
@@ -53,7 +54,6 @@ type
     Engine: IConnectionReliable;
     Pool: ICommDataPool;
     RemoteBoot: string;
-    PeerName: string;
     RetiredRemoteIds: TArray<UInt64>;
     LifecycleRevision: UInt64;
     RotationReply: UInt64;
@@ -94,7 +94,6 @@ type
     // 借出发布前注入，Connection 工厂独占实例时清除，握手期间只读。
     FDeliveredChannelsPool: IDeliveredChannelsPool;
     FLocalId: string;
-    FLocalPeer: IPeer;
     FBootId: string;
     FLastReceivedAt: Int64;
     FLastHelloSentAt: Int64;
@@ -221,8 +220,8 @@ type
     procedure Initialize(const AEndpoint: TPeerEndpoint;
       const ADeliveredChannelsPool: IDeliveredChannelsPool = nil;
       ALocalSocketId: Cardinal = PRIMARY_SOCKET_ID);
-    procedure Configure(const ALocalId, AName, ABootId: string;
-      const APool: ICommDataPool; const AOutput: ICommSender; const ALocalPeer: IPeer = nil);
+    procedure Configure(const ALocalId, ABootId: string;
+      const APool: ICommDataPool; const AOutput: ICommSender);
     procedure BindPeer(const APeer: IPeer);
     procedure SetReceiveOutPin(const APin: ICommReceiver);
     procedure SetPeerResolver(
@@ -249,6 +248,8 @@ type
     procedure Receive(const AData: ICommData);
     procedure ResetSameEndpoint;
     procedure ResetForReuse;
+    function ReadClosePath(out APath: TClosePath): Boolean;
+    function CloseEpoch(ALocalId, ARemoteId: UInt64): Boolean;
     procedure Close;
     function PendingBusinessCount: Integer;
     function PendingSessionBusinessCount(ASessionId: UInt64): Integer;
@@ -263,7 +264,6 @@ type
 implementation
 
 uses
-  P2P.Peer,
   Winapi.Windows, System.Diagnostics, System.Math,
   P2P.StableFrames;
 
@@ -459,29 +459,17 @@ end;
 
 {作用：给连接配置本机身份和统一网络发送 Pin。
  使用位置：Stable 建立 Connection 并开始发握手前。
- 实现方法：保存身份、名称、启动代次、数据池和下层发送接口。
+ 实现方法：保存身份、启动代次、数据池和下层发送接口。
  写入时间：2026-11-18 16:40。}
-procedure TStableConnection.Configure(const ALocalId, AName, ABootId: string;
-  const APool: ICommDataPool; const AOutput: ICommSender; const ALocalPeer: IPeer);
-var
-  APeer: TPeer;
-  AProfile: TPeerProfile;
+procedure TStableConnection.Configure(const ALocalId, ABootId: string;
+  const APool: ICommDataPool; const AOutput: ICommSender);
 begin
   if (FState = scClosed) or (ALocalId = '') or (ABootId = '') or
-    (AName = '') or (APool = nil) or (AOutput = nil) then
+    (APool = nil) or (AOutput = nil) then
     raise EArgumentException.Create('Invalid Stable handshake configuration');
   StringToGUID(ALocalId);
   StringToGUID(ABootId);
   FLocalId := ALocalId;
-  FLocalPeer := ALocalPeer;
-  if not Assigned(FLocalPeer) then
-  begin
-    APeer := TPeer.Create;
-    FLocalPeer := APeer;
-    APeer.Initialize(ALocalId, Default(TPeerEndpoint));
-    AProfile.Name := AName;
-    APeer.UpdateProfile(AProfile, [pfName]);
-  end;
   FBootId := ABootId;
   FPool := APool;
   FSendOutPin := AOutput;
@@ -602,7 +590,6 @@ begin
   if not Assigned(AState.StatusHandler) or (AState.PeerId = '') then
     Exit;
   AStatus.PeerId := AState.PeerId;
-  AStatus.PeerName := AState.PeerName;
   AStatus.RemoteBoot := AState.RemoteBoot;
   AStatus.Generation := AState.InboundId;
   AStatus.RemoteGeneration := AState.OutboundId;
@@ -790,7 +777,7 @@ end;
 
 {作用：构造一个 Connection 握手数据报。
  使用位置：首次和周期 HELLO，以及后续握手应答。
- 实现方法：沿用现有包头、启动代次、编号、版本和 UTF-8 名称编码，经统一网络发送 Pin 输出。
+ 实现方法：沿用现有包头、启动代次、编号和版本，经统一网络发送 Pin 输出。
  写入时间：2026-11-18 16:40。}
 procedure TStableConnection.SendHandshake(AKind: Byte; ATarget, ARevision: UInt64);
 var
@@ -810,7 +797,6 @@ begin
   AHandshake.InboundId := AState.InboundId;
   AHandshake.RotationReply := AState.RotationReply;
   AData := AState.Pool.Acquire;
-  AData.SharePayload(TEncoding.UTF8.GetBytes(FLocalPeer.Profile.Name));
   if AKind in [StableHelloPacket, StableHelloAckPacket] then
   begin
     AVersion := StableVersion;
@@ -1657,8 +1643,7 @@ var
   ABytes: TBytes;
   AHeader: TConnectionHeader;
   AHandshake: THandshakeHeader;
-  ANameOffset: Integer;
-  AId, ABoot, AName: string;
+  AId, ABoot: string;
   ARemoteId, AOldId, ALocalId, ARevision: UInt64;
   ASend, AReceive, ADelivered, ADeliveryHandler: TProc<ICommData>;
   AReplyStableHello, AReset, AAckForCurrentId: Boolean;
@@ -1683,8 +1668,7 @@ begin
     ReadProbe(AData);
     Exit;
   end;
-  if (Length(ABytes) < SizeOf(AHeader) + SizeOf(AHandshake) + 1) or
-    (Length(ABytes) > 1200) then
+  if Length(ABytes) < SizeOf(AHeader) + SizeOf(AHandshake) then
   begin
     TraceHandshakeRejection(AData, AInitial, 'validate', 'invalid_length');
     Exit;
@@ -1703,21 +1687,19 @@ begin
     TraceHandshakeRejection(AData, AInitial, 'validate', 'target_id_mismatch');
     Exit;
   end;
-  ANameOffset := SizeOf(AHeader) + SizeOf(AHandshake);
   if AHeader.Kind in [StableHelloPacket, StableHelloAckPacket] then
   begin
-    if (Length(ABytes) <= ANameOffset) or
-      (ABytes[ANameOffset] <> StableVersion) then
+    if (Length(ABytes) <> SizeOf(AHeader) + SizeOf(AHandshake) + SizeOf(Byte)) or
+      (ABytes[SizeOf(AHeader) + SizeOf(AHandshake)] <> StableVersion) then
     begin
       TraceHandshakeRejection(AData, AInitial, 'validate', 'stable_version_or_length');
       Exit;
     end;
-    Inc(ANameOffset);
-  end;
-  if (Length(ABytes) > ANameOffset + 120) or
-    not TryReadUtf8(ABytes, ANameOffset, AName) then
+  end
+  else if not (AHeader.Kind in [HelloPacket, HelloAckPacket]) or
+    (Length(ABytes) <> SizeOf(AHeader) + SizeOf(AHandshake)) then
   begin
-    TraceHandshakeRejection(AData, AInitial, 'validate', 'invalid_peer_name');
+    TraceHandshakeRejection(AData, AInitial, 'validate', 'invalid_length');
     Exit;
   end;
   Move(ABytes[SizeOf(AHeader)], AHandshake, SizeOf(AHandshake));
@@ -1850,7 +1832,6 @@ begin
     FShared.OutboundId := ARemoteId;
     FShared.RemoteBoot := ABoot;
     FShared.PeerId := AId;
-    FShared.PeerName := AName;
     FShared.Peer := AResolvedPeer;
     if Assigned(AEngine) and not Assigned(FShared.Engine) then
       FShared.Engine := AEngine;
@@ -1860,7 +1841,10 @@ begin
       FShared.DirectHandshakeConfirmed := ADirect;
     end;
     if AAckForCurrentId and (AHeader.Kind in [HelloAckPacket, StableHelloAckPacket]) then
+    begin
       FShared.State := scReady;
+      FShared.ViaRelay := AData.Context.ViaRelay;
+    end;
     TInterlocked.Exchange(FLastReceivedAt, Int64(GetTickCount64));
     ACurrent := FShared;
   finally
@@ -2102,7 +2086,6 @@ begin
         FShared.OutboundId := 0;
         FShared.RemoteBoot := '';
         FShared.PeerId := '';
-        FShared.PeerName := '';
         FShared.Peer := nil;
         FShared.RotationReply := ARotationReply;
         FShared.RetiredRemoteIds := ARetired;
@@ -2131,18 +2114,51 @@ begin
   end;
 end;
 
+{作用：读取已就绪路径的关闭凭据。使用位置：调度线程发起或验证连接关闭。
+ 实现方法：一次读取共享快照，避免混用两个代次。写入时间：2026-12-31 00:19。}
+function TStableConnection.ReadClosePath(out APath: TClosePath): Boolean;
+var
+  AState: TStableConnectionShared;
+begin
+  AState := ReadShared;
+  Result := (AState.State = scReady) and (AState.InboundId <> 0) and (AState.OutboundId <> 0);
+  if not Result then
+    Exit;
+  APath.LocalId := AState.InboundId;
+  APath.RemoteId := AState.OutboundId;
+  APath.Endpoint := FEndpoint;
+  if AState.VerifiedGeneration = AState.InboundId then
+    APath.VerifiedSource := AState.VerifiedSource
+  else
+    APath.VerifiedSource := Default(TPeerEndpoint);
+  APath.SocketId := FLocalSocketId;
+  APath.ViaRelay := AState.ViaRelay;
+end;
+
+{作用：本地无条件关闭。使用位置：超时和对象释放。
+ 实现方法：零编号仅限本地调用。写入时间：2026-12-31 00:19。}
+procedure TStableConnection.Close;
+begin
+  CloseEpoch(0, 0);
+end;
+
 {作用：关闭连接并释放全部待发和接收引用。
  使用位置：握手超时、端点退出或 Stable 停止时。
  实现方法：先发布关闭终态和摘下共享引用，锁外收尾及通知。
  写入时间：2026-11-18 13:25。}
-procedure TStableConnection.Close;
+function TStableConnection.CloseEpoch(ALocalId, ARemoteId: UInt64): Boolean;
 var
   APrevious: TStableConnectionShared;
 begin
+  Result := False;
   FSharedLock.Enter;
   try
+    if (ALocalId <> 0) and ((FShared.State <> scReady) or
+      (FShared.InboundId <> ALocalId) or (FShared.OutboundId <> ARemoteId)) then
+      Exit;
     if TInterlocked.CompareExchange(FCloseRequested, 1, 0) <> 0 then
       Exit;
+    Result := True;
     FCloseInProgress := True;
     APrevious := FShared;
     FChallenge := Default(TStableChallenge);
@@ -2192,7 +2208,6 @@ begin
   FEndpoint := Default(TPeerEndpoint);
   FLocalSocketId := 0;
   FLocalId := '';
-  FLocalPeer := nil;
   FBootId := '';
   FInboundId := 0;
   FStableDataTraceCount := 0;

@@ -11,7 +11,7 @@ uses
 type
   TCachedWanTimeout = procedure(const APeerId: TGUID; const AEndpoint: TPeerEndpoint) of object;
   TPeerPathDiscovery = procedure of object;
-  TPeerLanFound = procedure(const APeerId: TGUID; const AName: string;
+  TPeerLanFound = procedure(const APeerId: TGUID;
     const AEndpoint: TPeerEndpoint) of object;
   TPeerConnectionPhase = (pcpDiscoveringLan, pcpConnectingWan, pcpPunchingWan,
     pcpConnectingPunchedWan, pcpConnectingRelay, pcpLanDirect, pcpWanDirect,
@@ -96,7 +96,6 @@ type
     FTransport: IUdpTransport;
     FUdpNode: TUdpTransport;
     FNetwork: IConnections;
-    FLocalPeer: IPeer;
     FStableNode: TStableTransport;
     FRelayNode: TRelayClient;
     FRelayLifetime: ICommReceiver;
@@ -177,6 +176,7 @@ type
     property OnWanDiscovery: TPeerPathDiscovery write FOnWanDiscovery;
     function IsRelayed(const AEndpoint: P2P.Comm.Intf.TPeerEndpoint): Boolean;
     procedure ActivateConnections;
+    procedure NotifyDisconnect;
     procedure ShutdownConnections;
     property DataPool: ICommDataPool read FPool;
     property UdpNode: TUdpTransport read FUdpNode;
@@ -196,18 +196,9 @@ uses
 const
   PUNCH_DIRECT_CHECK_MS = 5000;
   LAN_CANDIDATE_WAIT_MS = 4000;
-  LAN_REQUEST = 7;
-  LAN_RESPONSE = 8;
   LAN_PORT_COUNT = 20;
   LAN_DISCOVERY_INTERVAL_MS = 10000;
-  LAN_NAME_LIMIT = 480;
   LAN_RECEIVE_BATCH = 32;
-
-type
-  TLanDiscoveryHeader = packed record
-    Connection: TConnectionHeader;
-    PeerId: TGUID;
-  end;
 
 {作用：绑定连接策略与协议栈。使用位置：按优先级登记策略时。
  实现方法：记录本策略的路径及就绪状态。写入时间：2026-12-18 23:38。}
@@ -257,27 +248,21 @@ begin
 end;
 
 {作用：通过实际通信端口发送发现报文。使用位置：LAN 策略的发现轮询。
- 实现方法：写入标准连接头、请求标识、本机 GUID 和 UTF-8 名称。
+ 实现方法：仅写入标准连接头、请求标识及本机 GUID。
  写入时间：2026-11-25 12:00。}
 procedure TP2PStack.TLanPathStrategy.SendDiscovery(AKind: Byte; AToken: UInt64;
   const ATarget: TPeerEndpoint);
 var
   AHeader: TLanDiscoveryHeader;
-  ABytes, AName: TBytes;
   AData: ICommData;
 begin
   AHeader.Connection.Version := ProtocolVersion;
   AHeader.Connection.Kind := AKind;
   AHeader.Connection.Target := AToken;
   AHeader.PeerId := FLocalId;
-  AName := TEncoding.UTF8.GetBytes(FStack.FLocalPeer.Profile.Name);
-  SetLength(ABytes, SizeOf(AHeader) + Length(AName));
-  Move(AHeader, ABytes[0], SizeOf(AHeader));
-  if Length(AName) > 0 then
-    Move(AName[0], ABytes[SizeOf(AHeader)], Length(AName));
   AData := FStack.DataPool.Acquire;
   AData.Endpoint := ATarget;
-  AData.SetPayload(ABytes);
+  AData.PushHeader(AHeader, SizeOf(AHeader));
   FStack.Transport.SendInPin.Send(AData);
 end;
 
@@ -293,13 +278,13 @@ begin
   for AIndex := 0 to LAN_PORT_COUNT - 1 do
   begin
     ATarget.Port := DEFAULT_UDP_PORT + AIndex;
-    SendDiscovery(LAN_REQUEST, FDiscoveryToken, ATarget);
+    SendDiscovery(LanRequestPacket, FDiscoveryToken, ATarget);
     APort := FPort + AIndex;
     if (APort <= High(Word)) and
       ((APort < DEFAULT_UDP_PORT) or (APort >= DEFAULT_UDP_PORT + LAN_PORT_COUNT)) then
     begin
       ATarget.Port := APort;
-      SendDiscovery(LAN_REQUEST, FDiscoveryToken, ATarget);
+      SendDiscovery(LanRequestPacket, FDiscoveryToken, ATarget);
     end;
   end;
 end;
@@ -314,7 +299,6 @@ var
   AHeader: TLanDiscoveryHeader;
   ABytes: TBytes;
   AOffset, ACount, AIndex: Integer;
-  AName: string;
   ATokenId: TGUID;
 begin
   ANow := GetTickCount64;
@@ -333,22 +317,17 @@ begin
     if not FStack.UdpNode.TakeLanPacket(AData) then
       Break;
     AData.BorrowPayload(ABytes, AOffset, ACount);
-    if (ACount < SizeOf(AHeader)) or (ACount > SizeOf(AHeader) + LAN_NAME_LIMIT) then
+    if not TryReadLanDiscovery(ABytes, AOffset, ACount, AHeader) or
+      IsEqualGUID(AHeader.PeerId, FLocalId) then
       Continue;
-    Move(ABytes[AOffset], AHeader, SizeOf(AHeader));
-    if IsEqualGUID(AHeader.PeerId, FLocalId) or IsEqualGUID(AHeader.PeerId, TGUID.Empty) then
-      Continue;
-    if AHeader.Connection.Kind = LAN_REQUEST then
-      SendDiscovery(LAN_RESPONSE, AHeader.Connection.Target, AData.Endpoint)
+    if AHeader.Connection.Kind = LanRequestPacket then
+      SendDiscovery(LanResponsePacket, AHeader.Connection.Target, AData.Endpoint)
     else if (FDiscoveryToken <> 0) and (AHeader.Connection.Target = FDiscoveryToken) and
       FStack.CanTryPath(AHeader.PeerId, Path) then
     begin
-      AName := TEncoding.UTF8.GetString(ABytes, AOffset + SizeOf(AHeader), ACount - SizeOf(AHeader));
-      if Length(AName) > 120 then
-        Continue;
       FStack.AddLanCandidate(AHeader.PeerId, AData.Endpoint);
       if Assigned(FStack.FOnLanFound) then
-        FStack.FOnLanFound(AHeader.PeerId, AName, AData.Endpoint);
+        FStack.FOnLanFound(AHeader.PeerId, AData.Endpoint);
     end;
   end;
 end;
@@ -633,7 +612,6 @@ begin
     ASettings := NetelSettings;
   if not Assigned(APeers) then
     APeers := TPeerList.Instance;
-  FLocalPeer := APeers.Ensure(AId, Default(TPeerEndpoint), False);
 
   FFallback := TDictionary<string, THandshakeAttempt>.Create;
   FVerifiedPunch := TDictionary<string, Boolean>.Create;
@@ -648,7 +626,7 @@ begin
   APunchStrategy := TPunchPathStrategy.Create(Self, sppPunched, pcpPunchedDirect);
   FPathStrategies.Add(APunchStrategy);
   FPathStrategies.Add(TRelayPathStrategy.Create(Self, sppRelay, pcpRelayed));
-  FDiscovery := TPeerDiscovery.Create(StringToGUID(AId), FLocalPeer,
+  FDiscovery := TPeerDiscovery.Create(StringToGUID(AId),
     ReadDiscoveryPath, ApplyVerifiedRoute, RestoreDiscoveryRelay);
   FDiscovery.OnInitialResult := APunchStrategy.InitialResult;
   FDiscovery.HolePunch.OnRelayOfferAllowed := MayAcceptPunch;
@@ -689,8 +667,7 @@ begin
   CreateGUID(ABootId);
   FStableNode.ConfigureHeartbeats(ASettings.WanHeartbeatSeconds, ASettings.LanHeartbeatSeconds,
     ASettings.DiscoveryServerIP, ASettings.DiscoveryServerPort, AUseSharedSettings);
-  FStableNode.ConfigureConnectionHandshake(AId, ASettings.Name,
-    GUIDToString(ABootId));
+  FStableNode.ConfigureConnectionHandshake(AId, GUIDToString(ABootId));
 end;
 
 {作用：登记可回退的直连尝试。使用位置：广域网发现完成。
@@ -1498,6 +1475,17 @@ end;
 procedure TP2PStack.ActivateConnections;
 begin
   FStableNode.ActivateConnectionPath;
+end;
+
+{作用：在网络可用时主动通知对端。使用位置：应用正常退出。
+ 实现方法：启动调度线程的退出阶段并统一限时等待。写入时间：2026-12-31 00:24。}
+procedure TP2PStack.NotifyDisconnect;
+begin
+  if Assigned(FStableNode) then
+  begin
+    FStableNode.BeginDisconnect;
+    FStableNode.WaitForDisconnect;
+  end;
 end;
 
 {作用：在解除 Pin 前停止全部 Connection 发送线程。

@@ -20,6 +20,7 @@ function TNetelAccounts.IssueIntroduction(const ADevice, AContact: string; const
 var
   AObject: TJSONObject;
   AKey, ADeviceKey, AIP, APort, AData, AHint: string;
+  APortNumber: Integer;
   ACached: TPair<string, string>;
   AExpires: Int64;
 begin
@@ -32,10 +33,10 @@ begin
   AHint := AContact;
   if AReverse then
     AHint := ADevice;
-  AIP := VarToStr(FConnection.ExecSQLScalar('select coalesce(LAN_IP,WAN_IP) from P2P_PEER where PEER_ID=?',
-    [AHint]));
-  APort := VarToStr(FConnection.ExecSQLScalar('select coalesce(LAN_PORT,WAN_PORT) from P2P_PEER where PEER_ID=?',
-    [AHint]));
+  AIP := FLocal.PeerAddress(AHint);
+  APort := '';
+  if FLocal.TryPeerPort(AHint, APortNumber) then
+    APort := IntToStr(APortNumber);
   AObject := TJSONObject.Create;
   try
     AObject.AddPair('kind', INTRO_KIND);
@@ -123,8 +124,7 @@ begin
       AKey := TAccountProof.Text(AObject, 'deviceKey');
       if (ARevision <= ARoster.Revision) and (DeviceKey(ARoster, ADevice) <> AKey) then
         Exit;
-      AStored := VarToStr(FConnection.ExecSQLScalar('select ACCOUNT_ID from NETEL_ACCOUNT_DEVICE where PEER_ID=?',
-        [APeer]));
+      AStored := FLocal.DeviceAccount(APeer);
       if (AStored <> '') and (AStored <> ARoster.AccountId) then
         Exit;
     end;
@@ -180,12 +180,10 @@ begin
     if Result.Key = '' then
       Exit;
     ALocal := GUIDToString(FPeer.Id);
-    APrevious := VarToStr(FConnection.ExecSQLScalar('select TICKET from NETEL_PEER_INTRO where LOCAL_PEER=? ' +
-      'and REMOTE_PEER=?', [ALocal, Result.Peer]));
+    APrevious := FLocal.PeerTicket(ALocal, Result.Peer);
     if APrevious <> Result.Ticket then
     begin
-      FConnection.ExecSQL('update or insert into NETEL_PEER_INTRO (LOCAL_PEER,REMOTE_PEER,TICKET) ' +
-        'values (?,?,?) matching (LOCAL_PEER,REMOTE_PEER)', [ALocal, Result.Peer, Result.Ticket]);
+      FLocal.WritePeerTicket(ALocal, Result.Peer, Result.Ticket);
       FPresented.Remove(Result.Peer);
     end;
     Result.IP := AParams.GetValue<string>('ip', '');
@@ -223,8 +221,7 @@ begin
   AEpoch := UIntToStr(ALocal) + '/' + UIntToStr(ARemote);
   if FPresented.TryGetValue(APeer, ALast) and (ALast = AEpoch) then
     Exit;
-  ATicket := VarToStr(FConnection.ExecSQLScalar('select TICKET from NETEL_PEER_INTRO ' +
-    'where LOCAL_PEER=? and REMOTE_PEER=?', [GUIDToString(FPeer.Id), APeer]));
+  ATicket := FLocal.PeerTicket(GUIDToString(FPeer.Id), APeer);
   if (ATicket = '') or (TrustedKey(APeer) = '') or (CheckTicket(ATicket, APeer, True) = '') then
     Exit;
   Result := INTRO_SHOW + '"' + SignIntroduction('show', ATicket, ALocal, ARemote) + '"}}';
@@ -325,12 +322,10 @@ begin
   if AAccount = FRoster.AccountId then
     Exit(FRoster);
   Result := Default(TAccountRoster);
-  AKey := VarToStr(FConnection.ExecSQLScalar('select PUBLIC_KEY from NETEL_ACCOUNT where ACCOUNT_ID=?',
-    [AAccount]));
+  AKey := FLocal.AccountPublicKey(AAccount);
   if AKey = '' then
     Exit;
-  AData := VarToStr(FConnection.ExecSQLScalar('select SIGNED_ROSTER from NETEL_ACCOUNT_ROSTER where ACCOUNT_ID=?',
-    [AAccount]));
+  AData := FLocal.SignedRoster(AAccount);
   try
     Result := TAccountProof.ReadRoster(AData, AKey);
     if Result.AccountId <> AAccount then
@@ -363,24 +358,9 @@ end;
 {作用：从本库查询该账号的投递候选。使用位置：账号消息分发。
  实现方法：按账号外键读取当前设备从表，后续再核验证书与在线连接。写入时间：2026-12-27 01:08。}
 function TNetelAccounts.DeviceIds(const AAccount: string): TArray<string>;
-var
-  AQuery: TFDQuery;
 begin
   Result := nil;
-  AQuery := TFDQuery.Create(nil);
-  try
-    AQuery.Connection := FConnection;
-    AQuery.SQL.Text := 'select PEER_ID from NETEL_ACCOUNT_DEVICE where ACCOUNT_ID=:account';
-    AQuery.ParamByName('account').AsString := AAccount;
-    AQuery.Open;
-    while not AQuery.Eof do
-    begin
-      Result := Result + [AQuery.Fields[0].AsString];
-      AQuery.Next;
-    end;
-  finally
-    AQuery.Free;
-  end;
+  Result := FLocal.DeviceIds(AAccount);
 end;
 
 {作用：读取证书声明的设备公钥。使用位置：账号归属检查和撤销通知。
@@ -389,8 +369,7 @@ function TNetelAccounts.CertifiedPeerKey(const APeer: string): string;
 var
   AAccount: string;
 begin
-  AAccount := VarToStr(FConnection.ExecSQLScalar('select ACCOUNT_ID from NETEL_ACCOUNT_DEVICE ' +
-    'where PEER_ID=?', [APeer]));
+  AAccount := FLocal.DeviceAccount(APeer);
   if AAccount = '' then
     Exit('');
   Result := DeviceKey(ReadRoster(AAccount), APeer);
@@ -423,14 +402,12 @@ end;
  实现方法：事务内提交当前名单和从表，本机账号再刷新内存。写入时间：2026-12-27 01:00。}
 procedure TNetelAccounts.CommitRoster(const ARoster: TAccountRoster);
 begin
-  FConnection.StartTransaction;
-  try
-    SaveRoster(ARoster);
-    FConnection.Commit;
-  except
-    FConnection.Rollback;
-    raise;
-  end;
+  FLocal.Transact(
+    procedure
+    begin
+      SaveRoster(ARoster);
+    end);
+
   if ARoster.AccountId = FRoster.AccountId then
     FRoster := ARoster;
   Inc(FChatVersion);
@@ -521,53 +498,35 @@ end;
  实现方法：使用账号主键，排除历史转出账号。写入时间：2026-12-27 00:53。}
 function TNetelAccounts.Contacts(AIncludeInactive: Boolean): TArray<TAccountContact>;
 var
-  AQuery: TFDQuery;
   AContact: TAccountContact;
 begin
   Result := nil;
-  AQuery := TFDQuery.Create(nil);
-  try
-    AQuery.Connection := FConnection;
-    AQuery.SQL.Text := 'select A.ACCOUNT_ID,A.ACCOUNT_NAME,L.REVISION,L.IS_DELETED,L.IS_BLOCKED,' +
-      'R.REVISION,R.IS_DELETED from NETEL_ACCOUNT A left join NETEL_FRIEND_EDGE L ' +
-      'on L.OWNER_ID=:me and L.OTHER_ID=A.ACCOUNT_ID left join NETEL_FRIEND_EDGE R ' +
-      'on R.OWNER_ID=A.ACCOUNT_ID and R.OTHER_ID=:local where (A.ACCOUNT_ID=:self or L.REVISION is not null ' +
-      'or R.REVISION is not null) and exists (select 1 from NETEL_ACCOUNT_DEVICE D ' +
-      'where D.ACCOUNT_ID=A.ACCOUNT_ID) order by A.ACCOUNT_NAME,A.ACCOUNT_ID';
-    AQuery.Params[0].AsString := FRoster.AccountId;
-    AQuery.Params[1].AsString := FRoster.AccountId;
-    AQuery.Params[2].AsString := FRoster.AccountId;
-    AQuery.Open;
-    while not AQuery.Eof do
+  for var AStoredRow in FLocal.Contacts(FRoster.AccountId) do
+  begin
+    AContact.Id := AStoredRow.Id;
+    AContact.Name := AStoredRow.Name;
+    AContact.Revision := AStoredRow.Revision;
+    AContact.Deleted := AStoredRow.Deleted;
+    AContact.Blocked := AStoredRow.Blocked;
+    AContact.Active := (AContact.Id = FRoster.AccountId) or
+      ((AContact.Revision > 0) and not AContact.Deleted and AStoredRow.HasOther and
+      not AStoredRow.OtherDeleted);
+    AContact.Status := '已关联';
+    if AContact.Id = FRoster.AccountId then
     begin
-      AContact.Id := AQuery.Fields[0].AsString;
-      AContact.Name := AQuery.Fields[1].AsString;
-      AContact.Revision := AQuery.Fields[2].AsLargeInt;
-      AContact.Deleted := AQuery.Fields[3].AsBoolean;
-      AContact.Blocked := AQuery.Fields[4].AsBoolean;
-      AContact.Active := (AContact.Id = FRoster.AccountId) or
-        ((AContact.Revision > 0) and not AContact.Deleted and not AQuery.Fields[5].IsNull and
-        not AQuery.Fields[6].AsBoolean);
-      AContact.Status := '已关联';
-      if AContact.Id = FRoster.AccountId then
-      begin
-        AContact.Name := '发给自己';
-        AContact.Status := '本人设备';
-      end
-      else if AContact.Blocked then
-        AContact.Status := '已屏蔽'
-      else if AContact.Deleted then
-        AContact.Status := '已删除'
-      else if AQuery.Fields[6].AsBoolean then
-        AContact.Status := '对方已停止联系'
-      else if not AContact.Active then
-        AContact.Status := '待确认';
-      if AIncludeInactive or AContact.Active then
-        Result := Result + [AContact];
-      AQuery.Next;
-    end;
-  finally
-    AQuery.Free;
+      AContact.Name := '发给自己';
+      AContact.Status := '本人设备';
+    end
+    else if AContact.Blocked then
+      AContact.Status := '已屏蔽'
+    else if AContact.Deleted then
+      AContact.Status := '已删除'
+    else if AStoredRow.OtherDeleted then
+      AContact.Status := '对方已停止联系'
+    else if not AContact.Active then
+      AContact.Status := '待确认';
+    if AIncludeInactive or AContact.Active then
+      Result := Result + [AContact];
   end;
 end;
 
@@ -575,33 +534,17 @@ end;
  实现方法：按当前账号和对方账号过滤最近 100 条。写入时间：2026-12-27 00:53。}
 function TNetelAccounts.ReadTexts(const AAccount: string): TArray<TAccountText>;
 var
-  AQuery: TFDQuery;
   AMessage: TAccountText;
 begin
   Result := nil;
-  AQuery := TFDQuery.Create(nil);
-  try
-    AQuery.Connection := FConnection;
-    AQuery.SQL.Text := 'select first 100 MESSAGE_ID,AUTHOR_ACCOUNT,TARGET_ACCOUNT,BODY,SENT_AT ' +
-      'from NETEL_ACCOUNT_MESSAGE where GROUP_ID is null and ((AUTHOR_ACCOUNT=:me1 and TARGET_ACCOUNT=:target1) ' +
-      'or (AUTHOR_ACCOUNT=:target2 and TARGET_ACCOUNT=:me2)) order by SENT_AT desc,MESSAGE_ID desc';
-    AQuery.Params[0].AsString := FRoster.AccountId;
-    AQuery.Params[1].AsString := AAccount;
-    AQuery.Params[2].AsString := AAccount;
-    AQuery.Params[3].AsString := FRoster.AccountId;
-    AQuery.Open;
-    while not AQuery.Eof do
-    begin
-      AMessage.Id := AQuery.Fields[0].AsString;
-      AMessage.Sender := AQuery.Fields[1].AsString;
-      AMessage.Target := AQuery.Fields[2].AsString;
-      AMessage.Body := AQuery.Fields[3].AsString;
-      AMessage.SentAt := AQuery.Fields[4].AsLargeInt;
-      Result := Result + [AMessage];
-      AQuery.Next;
-    end;
-  finally
-    AQuery.Free;
+  for var AStoredRow in FLocal.RecentTexts(FRoster.AccountId, AAccount) do
+  begin
+    AMessage.Id := AStoredRow.Id;
+    AMessage.Sender := AStoredRow.Sender;
+    AMessage.Target := AStoredRow.Target;
+    AMessage.Body := AStoredRow.Body;
+    AMessage.SentAt := AStoredRow.SentAt;
+    Result := Result + [AMessage];
   end;
 end;
 
@@ -610,31 +553,21 @@ end;
 procedure TNetelAccounts.StoreText(const AMessage: TAccountText; const AAuthor, AWire: string);
 var
   AStored: string;
-  AGroup: Variant;
 begin
-  AStored := VarToStr(FConnection.ExecSQLScalar('select WIRE from NETEL_ACCOUNT_MESSAGE where MESSAGE_ID=?',
-    [AMessage.Id]));
+  AStored := FLocal.MessageWire(AMessage.Id);
   if AStored = AWire then
     Exit;
   if AStored <> '' then
     raise EInvalidOpException.Create('账号消息标识冲突');
-  AGroup := Null;
-  if AMessage.GroupId <> '' then
-    AGroup := AMessage.GroupId;
-  FConnection.StartTransaction;
-  try
-    FConnection.ExecSQL('insert into NETEL_ACCOUNT_MESSAGE ' +
-      '(MESSAGE_ID,AUTHOR_ACCOUNT,TARGET_ACCOUNT,AUTHOR_PEER,SENT_AT,BODY,WIRE,LOCAL_SEQ,GROUP_ID,GROUP_REVISION) ' +
-      'values (?,?,?,?,?,?,?,next value for CHAT_SEND_SEQUENCE,?,?)',
-      [AMessage.Id, AMessage.Sender, AMessage.Target, AAuthor, AMessage.SentAt, AMessage.Body, AWire,
-        AGroup, AMessage.GroupRevision]);
-    if AMessage.GroupId = '' then
-      SaveScope(AMessage, AAuthor);
-    FConnection.Commit;
-  except
-    FConnection.Rollback;
-    raise;
-  end;
+  FLocal.Transact(
+    procedure
+    begin
+      FLocal.InsertAccountMessage(AMessage.Id, AMessage.Sender, AMessage.Target, AAuthor,
+        AMessage.SentAt, AMessage.Body, AWire, AMessage.GroupId, AMessage.GroupRevision);
+      if AMessage.GroupId = '' then
+        SaveScope(AMessage, AAuthor);
+    end);
+
   Inc(FChatVersion);
 end;
 
@@ -672,7 +605,6 @@ function TNetelAccounts.ChatHistory(const AChat: string; ABefore: Int64;
   ALimit: Integer): TArray<TChatMessage>;
 var
   ATarget: string;
-  AQuery: TFDQuery;
   ARow: TChatMessage;
 begin
   Result := nil;
@@ -683,33 +615,16 @@ begin
     Exit;
   if ABefore = 0 then
     ABefore := High(Int64);
-  AQuery := TFDQuery.Create(nil);
-  try
-    AQuery.Connection := FConnection;
-    AQuery.SQL.Text := 'select first ' + IntToStr(ALimit) +
-      ' LOCAL_SEQ,MESSAGE_ID,AUTHOR_ACCOUNT,AUTHOR_PEER,BODY,SENT_AT from NETEL_ACCOUNT_MESSAGE ' +
-      'where GROUP_ID is null and LOCAL_SEQ<:before and ((AUTHOR_ACCOUNT=:me1 and TARGET_ACCOUNT=:target1) ' +
-      'or (AUTHOR_ACCOUNT=:target2 and TARGET_ACCOUNT=:me2)) order by LOCAL_SEQ desc';
-    AQuery.Params[0].AsLargeInt := ABefore;
-    AQuery.Params[1].AsString := FRoster.AccountId;
-    AQuery.Params[2].AsString := ATarget;
-    AQuery.Params[3].AsString := ATarget;
-    AQuery.Params[4].AsString := FRoster.AccountId;
-    AQuery.Open;
-    while not AQuery.Eof do
-    begin
-      ARow := Default(TChatMessage);
-      ARow.Sequence := AQuery.Fields[0].AsLargeInt;
-      ARow.Id := AQuery.Fields[1].AsString;
-      ARow.Outgoing := AQuery.Fields[2].AsString = FRoster.AccountId;
-      ARow.Sender := AQuery.Fields[3].AsString;
-      ARow.Body := AQuery.Fields[4].AsString;
-      ARow.StoredAt := UnixToDateTime(AQuery.Fields[5].AsLargeInt, False);
-      Result := [ARow] + Result;
-      AQuery.Next;
-    end;
-  finally
-    AQuery.Free;
+  for var AStoredRow in FLocal.DirectHistory(ABefore, FRoster.AccountId, ATarget, ALimit) do
+  begin
+    ARow := Default(TChatMessage);
+    ARow.Sequence := AStoredRow.Sequence;
+    ARow.Id := AStoredRow.Id;
+    ARow.Outgoing := AStoredRow.Author = FRoster.AccountId;
+    ARow.Sender := AStoredRow.Peer;
+    ARow.Body := AStoredRow.Body;
+    ARow.StoredAt := UnixToDateTime(AStoredRow.SentAt, False);
+    Result := [ARow] + Result;
   end;
 end;
 
@@ -851,6 +766,8 @@ begin
                 ATransport(APeer, AKey, ANotice);
             end;
         if ARoster.AccountId = FRoster.AccountId then
+          SendSettingsVersion(APeer, AKey, ATransport);
+        if ARoster.AccountId = FRoster.AccountId then
           for AShare in AContacts do
             if AShare.Id <> FRoster.AccountId then
             begin
@@ -893,8 +810,7 @@ begin
     AText.StartsWith(ACCOUNT_READ) or AText.StartsWith(ACCOUNT_READ_ACK);
   if not Result or (AKey = '') then
     Exit;
-  AAccount := VarToStr(FConnection.ExecSQLScalar('select ACCOUNT_ID from NETEL_ACCOUNT_DEVICE where PEER_ID=?',
-    [APeer]));
+  AAccount := FLocal.DeviceAccount(APeer);
   if AAccount = '' then
   begin
     if not ARosterNotice or not FIntroduced.TryGetValue(APeer, AAccount) or (TrustedKey(APeer) <> AKey) then
@@ -952,34 +868,27 @@ begin
       AMessage.Id := TAccountProof.Id(AParams, 'id');
       if AText.StartsWith(ACCOUNT_READ) then
       begin
-        if FConnection.ExecSQL('update NETEL_CHAT_SCOPE set IS_READ=true where MESSAGE_ID=? ' +
-          'and OWNER_ID=? and IS_READ=false', [AMessage.Id, FRoster.AccountId]) > 0 then
+        if FLocal.MarkMessageRead(AMessage.Id, FRoster.AccountId) > 0 then
           Inc(FChatVersion);
         ATransport(APeer, AKey, ACCOUNT_READ_ACK + '{"id":"' + AMessage.Id + '"}}');
       end
       else
-        FConnection.ExecSQL('update NETEL_CHAT_TARGET set READ_ACK=true where MESSAGE_ID=? and PEER_ID=? ' +
-          'and COPY_ONLY=true and CERT_ID=(select CERTIFICATE_ID from NETEL_ACCOUNT_DEVICE where PEER_ID=?)',
-          [AMessage.Id, APeer, APeer]);
+        FLocal.ConfirmRead(AMessage.Id, APeer);
       Exit;
     end;
     if not AReceive then
     begin
       AMessage.Id := TAccountProof.Id(AParams, 'id');
-      AGroupId := VarToStr(FConnection.ExecSQLScalar('select GROUP_ID from NETEL_ACCOUNT_MESSAGE ' +
-        'where MESSAGE_ID=? and AUTHOR_PEER=? and AUTHOR_ACCOUNT=?', [AMessage.Id, ALocal, FRoster.AccountId]));
+      AGroupId := FLocal.MessageGroup(AMessage.Id, ALocal, FRoster.AccountId);
       if AGroupId = '' then
       begin
         ProcessReceipt(APeer, AAccount, AMessage.Id);
         Exit;
       end;
-      ATarget := VarToStr(FConnection.ExecSQLScalar('select TARGET_ACCOUNT from NETEL_ACCOUNT_MESSAGE ' +
-        'where MESSAGE_ID=? and AUTHOR_PEER=? and AUTHOR_ACCOUNT=?',
-        [AMessage.Id, ALocal, FRoster.AccountId]));
+      ATarget := FLocal.MessageRecipient(AMessage.Id, ALocal, FRoster.AccountId);
       if (ATarget <> '') and (((AGroupId = '') and ((AAccount = FRoster.AccountId) or (AAccount = ATarget))) or
         ((AGroupId <> '') and (GroupMemberKey(ReadGroup(AGroupId), AAccount) <> ''))) then
-        FConnection.ExecSQL('update or insert into NETEL_ACCOUNT_DELIVERY (MESSAGE_ID,PEER_ID) values (?,?) ' +
-          'matching (MESSAGE_ID,PEER_ID)', [AMessage.Id, APeer]);
+        FLocal.RecordDelivery(AMessage.Id, APeer);
       Exit;
     end;
     AWire := TAccountProof.Text(AParams, 'wire');

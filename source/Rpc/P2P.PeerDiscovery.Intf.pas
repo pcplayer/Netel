@@ -12,7 +12,6 @@ const
 type
   TWanPeerEndpoint = record
     PeerId: string;
-    Name: string;
     IP: string;
     Port: Integer;
   end;

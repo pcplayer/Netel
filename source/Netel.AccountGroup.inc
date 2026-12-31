@@ -76,12 +76,10 @@ var
   AOwner, AWire, AOwnerKey: string;
 begin
   Result := Default(TAccountGroup);
-  AOwner := VarToStr(FConnection.ExecSQLScalar('select OWNER_ID from NETEL_ACCOUNT_GROUP where GROUP_ID=?',
-    [AId]));
+  AOwner := FLocal.GroupOwner(AId);
   if AOwner = '' then
     Exit;
-  AWire := VarToStr(FConnection.ExecSQLScalar('select WIRE from NETEL_ACCOUNT_GROUP where GROUP_ID=?',
-    [AId]));
+  AWire := FLocal.GroupWire(AId);
   AOwnerKey := ReadRoster(AOwner).PublicKey;
   if AOwnerKey <> '' then
     Result := DecodeGroup(AWire, AOwnerKey);
@@ -91,24 +89,14 @@ end;
  实现方法：逐个加载经过验证的名单版本。写入时间：2026-12-27 01:50。}
 function TNetelAccounts.Groups: TArray<TAccountGroup>;
 var
-  AQuery: TFDQuery;
   AGroup: TAccountGroup;
 begin
   Result := nil;
-  AQuery := TFDQuery.Create(nil);
-  try
-    AQuery.Connection := FConnection;
-    AQuery.SQL.Text := 'select GROUP_ID from NETEL_ACCOUNT_GROUP order by GROUP_ID';
-    AQuery.Open;
-    while not AQuery.Eof do
-    begin
-      AGroup := ReadGroup(AQuery.Fields[0].AsString);
-      if AGroup.Id <> '' then
-        Result := Result + [AGroup];
-      AQuery.Next;
-    end;
-  finally
-    AQuery.Free;
+  for var AStoredRow in FLocal.GroupIds do
+  begin
+    AGroup := ReadGroup(AStoredRow);
+    if AGroup.Id <> '' then
+      Result := Result + [AGroup];
   end;
 end;
 
@@ -116,11 +104,7 @@ end;
  实现方法：用已验证的群主和群成员账号公钥约束引荐。写入时间：2026-12-27 01:50。}
 function TNetelAccounts.GroupIntroduces(const AOwner, AAccount, APublicKey: string): Boolean;
 begin
-  Result := FConnection.ExecSQLScalar('select count(*) from NETEL_ACCOUNT_GROUP G ' +
-    'join NETEL_ACCOUNT_GROUP_MEMBER M on M.GROUP_ID=G.GROUP_ID ' +
-    'join NETEL_ACCOUNT_GROUP_MEMBER L on L.GROUP_ID=G.GROUP_ID ' +
-    'where G.OWNER_ID=? and G.CLOSED=0 and M.ACCOUNT_ID=? and M.PUBLIC_KEY=? and L.ACCOUNT_ID=?',
-    [AOwner, AAccount, APublicKey, FRoster.AccountId]) <> 0;
+  Result := FLocal.SharedGroupCount(AOwner, AAccount, APublicKey, FRoster.AccountId) <> 0;
 end;
 
 {作用：提交群状态和成员席位。使用位置：群主保存或接收群更新。
@@ -128,7 +112,6 @@ end;
 procedure TNetelAccounts.WriteGroup(const AGroup: TAccountGroup);
 var
   AExisting: TAccountGroup;
-  AMember: TAccountGroupMember;
 begin
   AExisting := ReadGroup(AGroup.Id);
   if AExisting.Id <> '' then
@@ -139,31 +122,25 @@ begin
     if AExisting.Revision >= AGroup.Revision then
       Exit;
   end;
-  FConnection.StartTransaction;
-  try
-    FConnection.ExecSQL('update or insert into NETEL_ACCOUNT_GROUP ' +
-      '(GROUP_ID,OWNER_ID,GROUP_NAME,REVISION,CLOSED,WIRE) values (?,?,?,?,?,?) matching (GROUP_ID)',
-      [AGroup.Id, AGroup.Owner, AGroup.Name, AGroup.Revision, Ord(AGroup.Closed), AGroup.Wire]);
-    FConnection.ExecSQL('delete from NETEL_ACCOUNT_GROUP_MEMBER where GROUP_ID=?', [AGroup.Id]);
-    if (AGroup.Owner = FRoster.AccountId) and IsManager then
-      for AMember in AExisting.Members do
-        if GroupMemberKey(AGroup, AMember.Id) = '' then
-          FConnection.ExecSQL('update or insert into NETEL_ACCOUNT_GROUP_REMOVAL ' +
-            '(GROUP_ID,ACCOUNT_ID,PUBLIC_KEY,WIRE) values (?,?,?,?) matching (GROUP_ID,ACCOUNT_ID)',
-            [AGroup.Id, AMember.Id, AMember.PublicKey, AGroup.Wire]);
-    for AMember in AGroup.Members do
+  FLocal.Transact(
+    procedure
+    var
+      AMember: TAccountGroupMember;
     begin
-      FConnection.ExecSQL('insert into NETEL_ACCOUNT_GROUP_MEMBER (GROUP_ID,ACCOUNT_ID,PUBLIC_KEY) values (?,?,?)',
-        [AGroup.Id, AMember.Id, AMember.PublicKey]);
-      if AGroup.Owner = FRoster.AccountId then
-        FConnection.ExecSQL('delete from NETEL_ACCOUNT_GROUP_REMOVAL where GROUP_ID=? and ACCOUNT_ID=?',
-          [AGroup.Id, AMember.Id]);
-    end;
-    FConnection.Commit;
-  except
-    FConnection.Rollback;
-    raise;
-  end;
+      FLocal.WriteAccountGroup(AGroup.Id, AGroup.Owner, AGroup.Name, AGroup.Revision, Ord(AGroup.Closed), AGroup.Wire);
+      FLocal.ClearGroupMembers(AGroup.Id);
+      if (AGroup.Owner = FRoster.AccountId) and IsManager then
+        for AMember in AExisting.Members do
+          if GroupMemberKey(AGroup, AMember.Id) = '' then
+            FLocal.WriteRemoval(AGroup.Id, AMember.Id, AMember.PublicKey, AGroup.Wire);
+      for AMember in AGroup.Members do
+      begin
+        FLocal.InsertGroupMember(AGroup.Id, AMember.Id, AMember.PublicKey);
+        if AGroup.Owner = FRoster.AccountId then
+          FLocal.CancelRemoval(AGroup.Id, AMember.Id);
+      end;
+    end);
+
   Inc(FChatVersion);
   FNextGroup := 0;
   FNextGroupState := 0;
@@ -249,8 +226,7 @@ var
   AMember: TAccountGroupMember;
 begin
   AGroup := OwnedGroup(AChat);
-  AMember.Id := VarToStr(FConnection.ExecSQLScalar('select ACCOUNT_ID from NETEL_ACCOUNT_DEVICE where PEER_ID=?',
-    [APeer]));
+  AMember.Id := FLocal.DeviceAccount(APeer);
   AMember.PublicKey := ReadRoster(AMember.Id).PublicKey;
   if (AMember.PublicKey = '') or not Linked(AMember.Id) then
     raise EInvalidOpException.Create('请先完成该成员的双向账号好友关联');
@@ -335,29 +311,19 @@ end;
  实现方法：保留最后一个删除证据，待对方任一已验证设备上线后交付。写入时间：2026-12-27 02:15。}
 procedure TNetelAccounts.PumpGroupRemovals(const ATransport: TAccountTransport);
 var
-  AQuery: TFDQuery;
   ARoster: TAccountRoster;
   APeer, AKey: string;
 begin
-  AQuery := TFDQuery.Create(nil);
-  try
-    AQuery.Connection := FConnection;
-    AQuery.SQL.Text := 'select ACCOUNT_ID,PUBLIC_KEY,WIRE from NETEL_ACCOUNT_GROUP_REMOVAL';
-    AQuery.Open;
-    while not AQuery.Eof do
-    begin
-      ARoster := ReadRoster(AQuery.Fields[0].AsString);
-      if ARoster.PublicKey = AQuery.Fields[1].AsString then
-        for APeer in DeviceIds(ARoster.AccountId) do
-        begin
-          AKey := DeviceKey(ARoster, APeer);
-          if AKey <> '' then
-            ATransport(APeer, AKey, ACCOUNT_GROUP_STATE + '{"wire":"' + AQuery.Fields[2].AsString + '"}}');
-        end;
-      AQuery.Next;
-    end;
-  finally
-    AQuery.Free;
+  for var AStoredRow in FLocal.GroupRemovals do
+  begin
+    ARoster := ReadRoster(AStoredRow.Account);
+    if ARoster.PublicKey = AStoredRow.Key then
+      for APeer in DeviceIds(ARoster.AccountId) do
+      begin
+        AKey := DeviceKey(ARoster, APeer);
+        if AKey <> '' then
+          ATransport(APeer, AKey, ACCOUNT_GROUP_STATE + '{"wire":"' + AStoredRow.Wire + '"}}');
+      end;
   end;
 end;
 
@@ -411,7 +377,6 @@ var
   AGroup: TAccountGroup;
   AMember, AShared: TAccountGroupMember;
   ARoster, ADeclared: TAccountRoster;
-  AQuery: TFDQuery;
   ALocal, APeer, AKey: string;
   AShareNow: Boolean;
 begin
@@ -428,64 +393,41 @@ begin
     if IsManager then
       PumpGroupRemovals(ATransport);
   end;
-  AQuery := TFDQuery.Create(nil);
-  try
-    AQuery.Connection := FConnection;
-    for AGroup in Groups do
+  for AGroup in Groups do
+  begin
+    if GroupMemberKey(AGroup, FRoster.AccountId) <> FRoster.PublicKey then
+      Continue;
+    for AMember in AGroup.Members do
     begin
-      if GroupMemberKey(AGroup, FRoster.AccountId) <> FRoster.PublicKey then
+      ARoster := ReadRoster(AMember.Id);
+      if ARoster.PublicKey <> AMember.PublicKey then
         Continue;
-      for AMember in AGroup.Members do
+      for APeer in DeviceIds(AMember.Id) do
       begin
-        ARoster := ReadRoster(AMember.Id);
-        if ARoster.PublicKey <> AMember.PublicKey then
+        if APeer = ALocal then
           Continue;
-        for APeer in DeviceIds(AMember.Id) do
+        AKey := DeviceKey(ARoster, APeer);
+        if (AKey = '') or not ATransport(APeer, AKey, '') then
+          Continue;
+        if AShareNow and ((AGroup.Owner = FRoster.AccountId) or (AMember.Id = FRoster.AccountId)) then
         begin
-          if APeer = ALocal then
-            Continue;
-          AKey := DeviceKey(ARoster, APeer);
-          if (AKey = '') or not ATransport(APeer, AKey, '') then
-            Continue;
-          if AShareNow and ((AGroup.Owner = FRoster.AccountId) or (AMember.Id = FRoster.AccountId)) then
-          begin
-            ATransport(APeer, AKey, ACCOUNT_GROUP_STATE + '{"wire":"' + AGroup.Wire + '"}}');
-            if AGroup.Owner = FRoster.AccountId then
-              for AShared in AGroup.Members do
-                if (AShared.Id <> AMember.Id) and (AShared.Id <> FRoster.AccountId) then
-                begin
-                  ADeclared := ReadRoster(AShared.Id);
-                  if ADeclared.PublicKey = AShared.PublicKey then
-                    ATransport(APeer, AKey, ACCOUNT_ROSTER_NOTICE + EncodeAccountRoster(ADeclared) + '}');
-                end;
-          end;
-          if AGroup.Closed then
-            Continue;
-          AQuery.SQL.Text := 'select first 4 M.WIRE from NETEL_ACCOUNT_MESSAGE M where M.GROUP_ID=:group ' +
-            'and M.GROUP_REVISION=:revision and M.AUTHOR_PEER=:me and not exists ' +
-            '(select 1 from NETEL_ACCOUNT_DELIVERY D where D.MESSAGE_ID=M.MESSAGE_ID and D.PEER_ID=:peer) ' +
-            'order by M.LOCAL_SEQ';
-          AQuery.Params[0].AsString := AGroup.Id;
-          AQuery.Params[1].AsLargeInt := AGroup.Revision;
-          AQuery.Params[2].AsString := ALocal;
-          AQuery.Params[3].AsString := APeer;
-          AQuery.Open;
-          try
-            while not AQuery.Eof do
-            begin
-              if not ATransport(APeer, AKey, ACCOUNT_GROUP_TEXT + '{"wire":"' +
-                AQuery.Fields[0].AsString + '"}}') then
-                Break;
-              AQuery.Next;
-            end;
-          finally
-            AQuery.Close;
-          end;
+          ATransport(APeer, AKey, ACCOUNT_GROUP_STATE + '{"wire":"' + AGroup.Wire + '"}}');
+          if AGroup.Owner = FRoster.AccountId then
+            for AShared in AGroup.Members do
+              if (AShared.Id <> AMember.Id) and (AShared.Id <> FRoster.AccountId) then
+              begin
+                ADeclared := ReadRoster(AShared.Id);
+                if ADeclared.PublicKey = AShared.PublicKey then
+                  ATransport(APeer, AKey, ACCOUNT_ROSTER_NOTICE + EncodeAccountRoster(ADeclared) + '}');
+              end;
         end;
+        if AGroup.Closed then
+          Continue;
+        for var AStoredRow in FLocal.PendingGroupTexts(AGroup.Id, AGroup.Revision, ALocal, APeer) do
+          if not ATransport(APeer, AKey, ACCOUNT_GROUP_TEXT + '{"wire":"' + AStoredRow + '"}}') then
+            Break;
       end;
     end;
-  finally
-    AQuery.Free;
   end;
 end;
 
@@ -571,7 +513,6 @@ end;
  实现方法：按本库接收顺序翻页，保留群原作者账号。写入时间：2026-12-27 01:50。}
 function TNetelAccounts.GroupHistory(const AChat: string; ABefore: Int64; ALimit: Integer): TArray<TChatMessage>;
 var
-  AQuery: TFDQuery;
   ARow: TChatMessage;
 begin
   Result := nil;
@@ -579,31 +520,17 @@ begin
     Exit;
   if ABefore = 0 then
     ABefore := High(Int64);
-  AQuery := TFDQuery.Create(nil);
-  try
-    AQuery.Connection := FConnection;
-    AQuery.SQL.Text := 'select first ' + IntToStr(ALimit) +
-      ' M.LOCAL_SEQ,M.MESSAGE_ID,M.AUTHOR_ACCOUNT,A.ACCOUNT_NAME,M.BODY,M.SENT_AT ' +
-      'from NETEL_ACCOUNT_MESSAGE M join NETEL_ACCOUNT A on M.AUTHOR_ACCOUNT=A.ACCOUNT_ID ' +
-      'where M.GROUP_ID=:group and M.LOCAL_SEQ<:before order by M.LOCAL_SEQ desc';
-    AQuery.Params[0].AsString := Copy(AChat, Length(ACCOUNT_GROUP_PREFIX) + 1, MaxInt);
-    AQuery.Params[1].AsLargeInt := ABefore;
-    AQuery.Open;
-    while not AQuery.Eof do
-    begin
-      ARow := Default(TChatMessage);
-      ARow.Sequence := AQuery.Fields[0].AsLargeInt;
-      ARow.Id := AQuery.Fields[1].AsString;
-      ARow.Outgoing := AQuery.Fields[2].AsString = FRoster.AccountId;
-      ARow.Sender := AQuery.Fields[2].AsString;
-      ARow.SenderName := AQuery.Fields[3].AsString;
-      ARow.Body := AQuery.Fields[4].AsString;
-      ARow.StoredAt := UnixToDateTime(AQuery.Fields[5].AsLargeInt, False);
-      Result := [ARow] + Result;
-      AQuery.Next;
-    end;
-  finally
-    AQuery.Free;
+  for var AStoredRow in FLocal.GroupHistory(Copy(AChat, Length(ACCOUNT_GROUP_PREFIX) + 1, MaxInt), ABefore, ALimit) do
+  begin
+    ARow := Default(TChatMessage);
+    ARow.Sequence := AStoredRow.Sequence;
+    ARow.Id := AStoredRow.Id;
+    ARow.Outgoing := AStoredRow.Author = FRoster.AccountId;
+    ARow.Sender := AStoredRow.Author;
+    ARow.SenderName := AStoredRow.Name;
+    ARow.Body := AStoredRow.Body;
+    ARow.StoredAt := UnixToDateTime(AStoredRow.SentAt, False);
+    Result := [ARow] + Result;
   end;
 end;
 

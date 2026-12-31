@@ -16,11 +16,16 @@ type
 
   TSharedEntries = array of TSharedEntry;
 
-  TShareScope = (ssLegacy, ssPublic, ssFriends, ssSelectedFriends, ssInvalid);
+  TShareScope = (ssPaused = 0, ssPublic = 1, ssFriends = 2, ssAccessGroups = 4);
+
+  TShareAccess = record
+    FriendAccount: Boolean;
+    Groups: TArray<string>;
+  end;
 
   TLocalShare = record
     Id, Name, Folder: string;
-    Peers: TArray<string>;
+    GroupIds: TArray<string>;
     Scope: TShareScope;
   end;
 

@@ -214,7 +214,7 @@ type
     procedure Pump;
     property LocalReadEvent: THandle read FLocalReadEvent write FLocalReadEvent;
     function HasPendingInbound: Boolean;
-    procedure PeerChanged(const APeer: TContact);
+    procedure PeerChanged(const APeer: TConnectionPeer);
     procedure StableDelivered(const AData: ICommData);
     procedure StableSendFailed(const AFailure: TStableSendFailure);
     procedure Receive(const AData: ICommData);
@@ -1743,7 +1743,7 @@ end;
  使用位置：连接层状态通知时。
  实现方法：离线时保存可重投数据并清理连接内绑定。
  写入时间：2026-11-18 01:40（补注）。}
-procedure TSessionManager.PeerChanged(const APeer: TContact);
+procedure TSessionManager.PeerChanged(const APeer: TConnectionPeer);
 var
   AIndex: Integer;
 begin

@@ -6,16 +6,15 @@ uses
   P2P.Comm.Intf, P2P.Peer.Intf;
 
 type
-  TContact = record
+  TConnectionPeer = record
     Id: string;
-    Name: string;
     Endpoint: TPeerEndpoint;
     Online: Boolean;
   end;
 
   IConnectionReceiver = interface
     ['{15E31C0D-4BB8-4D72-9B1E-FC0A16523624}']
-    procedure PeerChanged(const APeer: TContact);
+    procedure PeerChanged(const APeer: TConnectionPeer);
   end;
 
   IConnections = interface

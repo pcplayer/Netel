@@ -35,10 +35,14 @@ type
     property Stopping: Boolean read GetStopping;
   end;
 
+  TGroupFileReady = function(const APeer, AId, AFolder, AName: string): Boolean of object;
+
   TFileTask = class
   public
     View: TFileTaskSnapshot;
-    ShareFolder: string;
+    ShareFolder, GroupShareId: string;
+    NextGroupCheck: UInt64;
+    GroupPaused: Boolean;
     Offer: TFileOfferHeader;
     Service: TFileTransferService;
     ServiceRef: IFileSessionReceiver;
@@ -70,10 +74,11 @@ type
     FSessions: ISessionManager;
     FAnomalies: TStableAnomalies;
     FOnInviteTrace: TFileInviteTrace;
+    FGroupFileReady: TGroupFileReady;
     FAllowSend, FReadyToSend: TFunc<string, string, Boolean>;
     FOnRemovalNotice: TFileRemovalNotice;
     procedure TraceInvite(const AEvent: string; ATask: TFileTask);
-    procedure AddSend(const APeerId, APath, AId, AShareFolder: string);
+    procedure AddSend(const APeerId, APath, AId, AShareFolder: string; const AGroupShareId: string = '');
     function TaskIo(ATask: TFileTask): TFileIo;
     procedure StopIo;
     procedure SetAnomalies(AValue: TStableAnomalies);
@@ -109,10 +114,11 @@ type
     property OnInviteTrace: TFileInviteTrace write FOnInviteTrace;
     function Snapshot: TArray<TFileTaskSnapshot>;
     procedure SendFile(const APeerId, APath: string);
+    property GroupFileReady: TGroupFileReady write FGroupFileReady;
     property AllowSend: TFunc<string, string, Boolean> write FAllowSend;
     property ReadyToSend: TFunc<string, string, Boolean> write FReadyToSend;
     procedure SendWithId(const APeerId, APath, AId: string);
-    procedure SendSharedFile(const APeerId, AFolder, AName, AId: string);
+    procedure SendSharedFile(const APeerId, AFolder, AName, AId: string; const AGroupShareId: string = '');
     procedure ExpectDownload(const APeerId, AName, APath, AId: string;
       const ADigest: string = ''; ASize: Int64 = 0);
     procedure CancelDownload(const AId: string);
@@ -121,7 +127,7 @@ type
     procedure DeleteTask(const AId: string);
     procedure ClearFinishedTasks;
     procedure SetRemovalNotice(AHandler: TFileRemovalNotice);
-    procedure FilePeerChanged(const APeer: TContact);
+    procedure FilePeerChanged(const APeer: TConnectionPeer);
     procedure FileSessionOpenFailed(const APeerId, ATransferId: string;
       AReason: TFileSessionOpenFailure);
     function TraceTag(const AData: ICommData; const ABytes: TBytes;
@@ -278,8 +284,8 @@ begin
   Result := Terminated;
 end;
 
-{作用：运行删除队列并关闭索引连接。使用位置：删除工作线程。
- 实现方法：退出队列循环后在同一线程释放连接。写入时间：2026-12-18 18:30。}
+{作用：运行删除队列并释放索引。使用位置：删除工作线程。
+ 实现方法：退出队列循环后在同一线程归还数据模块引用。写入时间：2026-12-18 18:30。}
 procedure TFileRemovalIo.Execute;
 begin
   try
@@ -429,6 +435,8 @@ begin
       AObject.AddPair('allowOverwrite', TJSONBool.Create(True));
     if ATask.ShareFolder <> '' then
       AObject.AddPair('shareFolder', ATask.ShareFolder);
+    if ATask.GroupShareId <> '' then
+      AObject.AddPair('groupShareId', ATask.GroupShareId);
     AObject.AddPair('out', TJSONBool.Create(ATask.View.Outgoing));
     if ATask.View.Outgoing then
       AObject.AddPair('size', IntToStr(ATask.Service.TotalBytes))
@@ -514,6 +522,7 @@ begin
         not AObject.TryGetValue<string>('digest', ADigestText) then
         Continue;
       AObject.TryGetValue<string>('shareFolder', ATask.ShareFolder);
+      AObject.TryGetValue<string>('groupShareId', ATask.GroupShareId);
       AObject.TryGetValue<Boolean>('allowOverwrite', ATask.AllowOverwrite);
       ATask.View.Status := ftsOffline;
       if not ATask.View.Outgoing then
@@ -716,15 +725,17 @@ end;
 {作用：以下载方提供的关联编号启动普通发送。使用位置：授权下载队列。
  实现方法：已有同编号任务不重复发送，源路径由共享目录和单层文件名组成。
  写入时间：2026-12-01 10:00。}
-procedure TFileTransfers.SendSharedFile(const APeerId, AFolder, AName, AId: string);
+procedure TFileTransfers.SendSharedFile(const APeerId, AFolder, AName, AId: string;
+  const AGroupShareId: string);
 begin
-  AddSend(APeerId, IncludeTrailingPathDelimiter(AFolder) + AName, AId, AFolder);
+  AddSend(APeerId, IncludeTrailingPathDelimiter(AFolder) + AName, AId, AFolder, AGroupShareId);
 end;
 
 {作用：建立发送任务。使用位置：主动发送和授权下载。
  实现方法：在通讯所有者创建任务并交给现有磁盘初始化流程。
  写入时间：2026-12-01 10:00。}
-procedure TFileTransfers.AddSend(const APeerId, APath, AId, AShareFolder: string);
+procedure TFileTransfers.AddSend(const APeerId, APath, AId, AShareFolder: string;
+  const AGroupShareId: string);
 var
   ATask: TFileTask;
 begin
@@ -738,6 +749,7 @@ begin
   try
     ATask.View.Id := AId;
     ATask.ShareFolder := AShareFolder;
+    ATask.GroupShareId := AGroupShareId;
     ATask.View.PeerId := APeerId;
     ATask.View.LocalPath := ExpandFileName(APath);
     ATask.View.DisplayName := ExtractFileName(APath);
@@ -1315,6 +1327,21 @@ begin
       ATask.RateAt := 0;
       ATask.View.BytesPerSecond := 0;
     end;
+    if (ATask.ShareFolder <> '') and
+      not (ATask.View.Status in [ftsComplete, ftsError, ftsDeclined]) then
+    begin
+      if ANow >= ATask.NextGroupCheck then
+      begin
+        ATask.GroupPaused := not Assigned(FGroupFileReady) or
+          not FGroupFileReady(ATask.View.PeerId, ATask.GroupShareId, ATask.ShareFolder, ATask.View.DisplayName);
+        ATask.NextGroupCheck := ANow + 1000;
+      end;
+      if ATask.GroupPaused then
+      begin
+        ATask.View.Status := ftsOffline;
+        Continue;
+      end;
+    end;
     if ATask.View.Outgoing and Assigned(FAllowSend) and
       not (ATask.View.Status in [ftsComplete, ftsError, ftsDeclined]) and
       not FAllowSend(ATask.View.Id, ATask.View.PeerId) then
@@ -1419,7 +1446,7 @@ end;
 
 { Purpose: Route connection changes. Usage: Shared session manager.
   Method: Invalidate volatile state of tasks belonging to the changed peer. }
-procedure TFileTransfers.FilePeerChanged(const APeer: TContact);
+procedure TFileTransfers.FilePeerChanged(const APeer: TConnectionPeer);
 var
   ATask: TFileTask;
 begin
@@ -1481,6 +1508,9 @@ begin
   begin
     if (ATask.View.PeerId <> APeerId) or (ATask.View.Outgoing and Assigned(FAllowSend) and
       not FAllowSend(ATransferId, APeerId)) then
+      Exit;
+    if (ATask.ShareFolder <> '') and (not Assigned(FGroupFileReady) or
+      not FGroupFileReady(APeerId, ATask.GroupShareId, ATask.ShareFolder, ATask.View.DisplayName)) then
       Exit;
     if ATask.View.Outgoing and Assigned(FReadyToSend) and not FReadyToSend(ATransferId, APeerId) then
       Exit;

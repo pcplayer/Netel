@@ -174,13 +174,28 @@ begin
   StartTest;
 end;
 
-{作用：显示本轮完成状态。使用位置：VCL 主线程收到 Worker 结果。
+{作用：显示有效速率。使用位置：实时读数和最终平均值。
+ 实现方法：低速时用十进制千字节避免舍入为零。写入时间：2026-12-29 17:44。}
+function SpeedText(ARate: Double): string;
+begin
+  if (ARate > 0) and (ARate < 0.01) then
+    Result := Format('%.2f kBps', [ARate * 1000])
+  else
+    Result := Format('%.2f MBps', [ARate]);
+end;
+
+{作用：显示本轮进度及完成状态。使用位置：VCL 主线程收到 Worker 结果。
  实现方法：匹配好友与编号，成功时保留实际速率并切换下一方向。写入时间：2026-12-19 17:14。}
 procedure TNetelPeerSpeedFrame.Complete(const APeer: string; const AId: TGUID;
   AOutcome: TPeerSpeedOutcome; ARate: Double);
 begin
-  if (APeer <> FPeer) or not IsEqualGUID(AId, FRequest) then
+  if (APeer <> FPeer) or IsEqualGUID(FRequest, TGUID.Empty) or not IsEqualGUID(AId, FRequest) then
     Exit;
+  if AOutcome = psoProgress then
+  begin
+    SpeedGauge.DisplayText := SpeedText(ARate);
+    Exit;
+  end;
   SpeedAnimationTimer.Enabled := False;
   FRequest := TGUID.Empty;
   SpeedGauge.DisplayText := '测速';
@@ -189,7 +204,7 @@ begin
   case AOutcome of
     psoSuccess:
       begin
-        SpeedGauge.DisplayText := Format('%.2f MBps', [ARate]);
+        SpeedGauge.DisplayText := SpeedText(ARate);
         SpeedGauge.Value := ARate;
         if FNext = psdUpload then
         begin

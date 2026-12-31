@@ -3,7 +3,7 @@
 interface
 
 uses
-  System.SysUtils, System.JSON, System.Generics.Collections, FireDAC.Comp.Client, P2P.Identity, Netel.AccountProof,
+  System.SysUtils, System.JSON, System.Generics.Collections, MdNetelLocal, P2P.Identity, Netel.AccountProof,
   P2P.Chat.Intf, P2P.Storage.Intf;
 
 type
@@ -14,6 +14,13 @@ type
     Revision: Int64;
     Active, Deleted, Blocked: Boolean;
   end;
+
+  TAccessGroup = record
+    Id, Name: string;
+    Members: TArray<string>;
+  end;
+
+  TAccessSubject = MdNetelLocal.TAccessSubject;
 
   TAccountText = record
     Id, Sender, Target, Body, GroupId: string;
@@ -62,7 +69,7 @@ type
       ExpiresAt, Revision: Int64;
     end;
   private
-    FConnection: TFDConnection;
+    FLocal: TMdNetelLocal;
     FDeviceKey: TPeerIdentity;
     FPeer: TPeerPublicIdentity;
     FRoster: TAccountRoster;
@@ -88,7 +95,13 @@ type
     FChatCache: TArray<TChatInfo>;
     FInactivePeers: TArray<string>;
     FOnRemovePeer: TAccountIntroductionEvent;
+    FOnGroupsRemoved: TProc;
     FWarnings: TDictionary<string, TAccountWarnings>;
+    function SettingsRevision: Int64;
+    procedure SignSettings;
+    procedure StoreSettings(ARevision: Int64; const AWire: string);
+    procedure ApplySettings(const AWire: string);
+    procedure SendSettingsVersion(const APeer, AKey: string; const ASend: TAccountTransport);
     function PeerAccount(const APeer: string): string;
     function Edge(const AOwner, AOther: string): Int64;
     function LinkId(const AOther: string): string;
@@ -147,10 +160,9 @@ type
     procedure CheckLocalDevice(const ARoster: TAccountRoster);
     function ReadRequest(const AData: string; out APeer: TPeerPublicIdentity): TJSONObject;
   public
-    constructor Create(AConnection: TFDConnection; const APeer: TPeerPublicIdentity;
+    constructor Create(ALocal: TMdNetelLocal; const APeer: TPeerPublicIdentity;
       ADeviceKey: TPeerIdentity);
     destructor Destroy; override;
-    class procedure EnsureSchema(AConnection: TFDConnection); static;
     property HomeId: string read FHomeId;
     property PendingId: string read FPendingId;
     property PendingNote: string read FPendingNote;
@@ -180,6 +192,13 @@ type
     procedure ImportContact(const AData, AAnchor, AKey: string);
     function Contacts(AIncludeInactive: Boolean = False): TArray<TAccountContact>;
     function Linked(const AOther: string): Boolean;
+    procedure HandleSettings(const APeer, AKey, AText: string; const ASend: TAccountTransport);
+    function AccessOwner: string;
+    function AccessGroups(AMembers: Boolean = False): TArray<TAccessGroup>;
+    function AccessSubject(const APeer, AKey: string): TAccessSubject;
+    function MemberGroups(const ASubject: TAccessSubject): TArray<string>;
+    function SaveAccessGroup(const AOwner: string; const AGroup: TAccessGroup): string;
+    procedure DeleteAccessGroup(const AOwner, AId: string);
     function FriendDetails(const AContact: TAccountContact): string;
     procedure AckIntroduction(const AManager, AKey: string; const AIntro: TPeerIntroduction; const ASend: TAccountTransport);
     procedure ChangeFriend(const AOwner, AOther: string; AExpected: Int64; ADeleted, ABlocked: Boolean);
@@ -200,6 +219,7 @@ type
     procedure SendGroupText(const AChat, ABody: string);
     property ChatVersion: UInt64 read FChatVersion;
     property InactivePeers: TArray<string> read FInactivePeers;
+    property OnGroupsRemoved: TProc write FOnGroupsRemoved;
     property OnRemovePeer: TAccountIntroductionEvent write FOnRemovePeer;
     function DirectAllowed(const APeer: string): Boolean;
     procedure SendText(const AAccount, AText: string);
@@ -229,7 +249,7 @@ type
 implementation
 
 uses
-  System.Classes, System.DateUtils, System.NetEncoding, System.Variants, System.Hash, Winapi.Windows, FireDAC.Stan.Param,
+  System.Classes, System.DateUtils, System.NetEncoding, System.Hash, Winapi.Windows,
   P2P.DirectChatSession, P2P.Peer.Intf, P2P.Peer;
 
 const
@@ -242,117 +262,9 @@ const
   PAIR_INCOMING = 2;
   PAIR_LIFETIME_SECONDS = 3600;
 
-{作用：准备账号表。使用位置：正式 Netel 首次打开当前库。
- 实现方法：按表检查并事务创建缺失结构。写入时间：2026-12-26 23:31。}
-class procedure TNetelAccounts.EnsureSchema(AConnection: TFDConnection);
-const
-  ANames: array[0..18] of string = ('NETEL_ACCOUNT', 'NETEL_ACCOUNT_ROSTER',
-    'NETEL_DEVICE_CERT', 'NETEL_ACCOUNT_DEVICE', 'NETEL_LOCAL_ACCOUNT_KEY', 'NETEL_ACCOUNT_PAIRING',
-    'NETEL_ACCOUNT_MESSAGE', 'NETEL_ACCOUNT_DELIVERY', 'NETEL_ACCOUNT_GROUP', 'NETEL_ACCOUNT_GROUP_MEMBER',
-    'NETEL_ACCOUNT_GROUP_REMOVAL',
-    'NETEL_LOCAL_IDENTITY', 'NETEL_ACCOUNT_OPERATION', 'NETEL_ACCOUNT_FILE_TARGET', 'NETEL_PEER_INTRO',
-    'NETEL_FRIEND_EDGE', 'NETEL_CHAT_SCOPE', 'NETEL_CHAT_TARGET', 'NETEL_HANDOFF');
-  ADefinitions: array[0..18] of string = (
-    'ACCOUNT_ID char(38) character set ASCII primary key, ' +
-    'ACCOUNT_NAME varchar(120) character set UTF8 not null, PUBLIC_KEY varchar(44) character set ASCII not null',
-    'ACCOUNT_ID char(38) character set ASCII primary key references NETEL_ACCOUNT, ' +
-    'ROSTER_GENERATION char(38) character set ASCII not null, REVISION bigint not null, ' +
-    'SIGNED_ROSTER blob sub_type text character set UTF8 not null, EXPIRES_AT timestamp not null',
-    'ACCOUNT_ID char(38) character set ASCII not null references NETEL_ACCOUNT, ' +
-    'PEER_ID char(38) character set ASCII not null references P2P_PEER, ' +
-    'CERTIFICATE_ID char(38) character set ASCII not null, SIGNED_CERT blob sub_type text character set UTF8 not null, ' +
-    'NOT_BEFORE timestamp not null, EXPIRES_AT timestamp not null, primary key (ACCOUNT_ID,CERTIFICATE_ID), ' +
-    'unique (ACCOUNT_ID,PEER_ID,CERTIFICATE_ID)',
-    'PEER_ID char(38) character set ASCII primary key references P2P_PEER, ' +
-    'ACCOUNT_ID char(38) character set ASCII not null references NETEL_ACCOUNT, ' +
-    'CERTIFICATE_ID char(38) character set ASCII not null, JOINED_AT timestamp not null, ' +
-    'ACCOUNT_ROLE smallint not null check (ACCOUNT_ROLE in (1,2)), ' +
-    'foreign key (ACCOUNT_ID,PEER_ID,CERTIFICATE_ID) references NETEL_DEVICE_CERT (ACCOUNT_ID,PEER_ID,CERTIFICATE_ID)',
-    'ACCOUNT_ID char(38) character set ASCII primary key references NETEL_ACCOUNT, ' +
-    'PROTECTED_SIGNING_KEY blob sub_type text character set ASCII not null',
-    'PAIR_ID char(38) character set ASCII primary key, ACCOUNT_ID char(38) character set ASCII not null, ' +
-    'PEER_ID char(38) character set ASCII not null, DIRECTION smallint not null, EXPIRES_AT bigint not null, ' +
-    'REVISION bigint not null, JOIN_REQUEST blob sub_type text character set UTF8 not null, ' +
-    'APPROVAL blob sub_type text character set UTF8, RECEIPT blob sub_type text character set UTF8',
-    'MESSAGE_ID char(38) character set ASCII primary key, ' +
-    'AUTHOR_ACCOUNT char(38) character set ASCII not null references NETEL_ACCOUNT, ' +
-    'TARGET_ACCOUNT char(38) character set ASCII not null references NETEL_ACCOUNT, ' +
-    'AUTHOR_PEER char(38) character set ASCII not null references P2P_PEER, SENT_AT bigint not null, LOCAL_SEQ bigint, ' +
-    'BODY blob sub_type text character set UTF8 not null, WIRE blob sub_type text character set ASCII not null, ' +
-    'GROUP_ID char(38) character set ASCII, GROUP_REVISION bigint',
-    'MESSAGE_ID char(38) character set ASCII not null references NETEL_ACCOUNT_MESSAGE, ' +
-    'PEER_ID char(38) character set ASCII not null references P2P_PEER, primary key (MESSAGE_ID, PEER_ID)',
-    'GROUP_ID char(38) character set ASCII primary key, OWNER_ID char(38) character set ASCII not null ' +
-    'references NETEL_ACCOUNT, GROUP_NAME varchar(120) character set UTF8 not null, ' +
-    'REVISION bigint not null, CLOSED smallint not null, WIRE blob sub_type text character set ASCII not null',
-    'GROUP_ID char(38) character set ASCII not null references NETEL_ACCOUNT_GROUP, ' +
-    'ACCOUNT_ID char(38) character set ASCII not null, PUBLIC_KEY varchar(44) character set ASCII not null, ' +
-    'primary key (GROUP_ID,ACCOUNT_ID)',
-    'GROUP_ID char(38) character set ASCII not null references NETEL_ACCOUNT_GROUP, ' +
-    'ACCOUNT_ID char(38) character set ASCII not null, PUBLIC_KEY varchar(44) character set ASCII not null, ' +
-    'WIRE blob sub_type text character set ASCII not null, primary key (GROUP_ID,ACCOUNT_ID)',
-    'PEER_ID char(38) character set ASCII primary key references P2P_PEER, ' +
-    'HOME_ACCOUNT_ID char(38) character set ASCII not null unique references NETEL_LOCAL_ACCOUNT_KEY',
-    'OP_ID char(38) character set ASCII primary key, ' +
-    'PEER_ID char(38) character set ASCII not null, ' +
-    'PEER_KEY varchar(44) character set ASCII not null, ' +
-    'PHASE varchar(16) character set ASCII not null, ' +
-    'EXPIRES_AT bigint not null, ' +
-    'PAYLOAD blob sub_type text character set ASCII not null',
-    'TRANSFER_ID varchar(64) character set ASCII primary key, ' +
-    'ACCOUNT_ID char(38) character set ASCII not null, ' +
-    'SENDER_CERTIFICATE_ID char(38) character set ASCII not null, ' +
-    'TARGET_CERTIFICATE_ID char(38) character set ASCII not null, ' +
-    'foreign key (ACCOUNT_ID,SENDER_CERTIFICATE_ID) references NETEL_DEVICE_CERT (ACCOUNT_ID,CERTIFICATE_ID), ' +
-    'foreign key (ACCOUNT_ID,TARGET_CERTIFICATE_ID) references NETEL_DEVICE_CERT (ACCOUNT_ID,CERTIFICATE_ID)',
-    'LOCAL_PEER char(38) character set ASCII not null, REMOTE_PEER char(38) character set ASCII not null, ' +
-    'TICKET blob sub_type text character set ASCII not null, primary key (LOCAL_PEER,REMOTE_PEER)',
-    'OWNER_ID char(38) character set ASCII not null, OTHER_ID char(38) character set ASCII not null, ' +
-    'REVISION bigint not null, IS_DELETED boolean not null, IS_BLOCKED boolean not null, ' +
-    'WIRE blob sub_type text character set ASCII not null, primary key (OWNER_ID,OTHER_ID)',
-    'MESSAGE_ID char(38) character set ASCII primary key references NETEL_ACCOUNT_MESSAGE, ' +
-    'OWNER_ID char(38) character set ASCII not null, OTHER_ID char(38) character set ASCII not null, ' +
-    'LINK_ID varchar(96) character set ASCII not null, IS_READ boolean not null, DELIVERED boolean not null',
-    'MESSAGE_ID char(38) character set ASCII not null references NETEL_ACCOUNT_MESSAGE, ' +
-    'PEER_ID char(38) character set ASCII not null, CERT_ID char(38) character set ASCII not null, ' +
-    'COPY_ONLY boolean not null, ACKED boolean not null, READ_ACK boolean not null, ' +
-    'primary key (MESSAGE_ID,PEER_ID)',
-    'LOCAL_PEER char(38) character set ASCII not null, REMOTE_PEER char(38) character set ASCII not null, ' +
-    'OTHER_PEER char(38) character set ASCII not null, TICKET_HASH varchar(64) character set ASCII not null, ' +
-    'primary key (LOCAL_PEER,REMOTE_PEER,OTHER_PEER)');
-var
-  AIndex: Integer;
-begin
-  AConnection.StartTransaction;
-  try
-    for AIndex := Low(ANames) to High(ANames) do
-      if AConnection.ExecSQLScalar('select count(*) from rdb$relations where rdb$relation_name=?',
-        [ANames[AIndex]]) = 0 then
-        AConnection.ExecSQL('create table ' + ANames[AIndex] + ' (' + ADefinitions[AIndex] + ')')
-      else if ANames[AIndex] = 'NETEL_ACCOUNT_MESSAGE' then
-      begin
-        if AConnection.ExecSQLScalar('select count(*) from rdb$relation_fields where rdb$relation_name=? ' +
-          'and rdb$field_name=?', [ANames[AIndex], 'LOCAL_SEQ']) = 0 then
-          AConnection.ExecSQL('alter table NETEL_ACCOUNT_MESSAGE add LOCAL_SEQ bigint');
-        if AConnection.ExecSQLScalar('select count(*) from rdb$relation_fields where rdb$relation_name=? ' +
-          'and rdb$field_name=?', [ANames[AIndex], 'GROUP_ID']) = 0 then
-        begin
-          AConnection.ExecSQL('alter table NETEL_ACCOUNT_MESSAGE add GROUP_ID char(38) character set ASCII');
-          AConnection.ExecSQL('alter table NETEL_ACCOUNT_MESSAGE add GROUP_REVISION bigint');
-        end;
-      end;
-    AConnection.Commit;
-  except
-    AConnection.Rollback;
-    raise;
-  end;
-  AConnection.ExecSQL('update NETEL_ACCOUNT_MESSAGE set LOCAL_SEQ=next value for CHAT_SEND_SEQUENCE ' +
-    'where LOCAL_SEQ is null');
-end;
-
 {作用：建立当前账号服务。使用位置：通讯所有者启动。
  实现方法：借用 Firebird 连接和设备密钥，恢复或创建单设备账号。写入时间：2026-12-26 23:31。}
-constructor TNetelAccounts.Create(AConnection: TFDConnection; const APeer: TPeerPublicIdentity;
+constructor TNetelAccounts.Create(ALocal: TMdNetelLocal; const APeer: TPeerPublicIdentity;
   ADeviceKey: TPeerIdentity);
 begin
   inherited Create;
@@ -361,20 +273,19 @@ begin
   FPresented := TDictionary<string, string>.Create;
   FIntroduced := TDictionary<string, string>.Create;
   FWarnings := TDictionary<string, TAccountWarnings>.Create;
-  FConnection := AConnection;
+  FLocal := ALocal;
   FDeviceKey := ADeviceKey;
   FPeer := APeer;
   if Trim(FPeer.Name) = '' then
     FPeer.Name := GUIDToString(FPeer.Id);
   FFragments := TDictionary<string, TFragment>.Create;
   FFileRules := TDictionary<string, string>.Create;
-  EnsureSchema(FConnection);
+  FLocal.EnsureAccountSchema;
   try
     LoadOrCreate;
     LoadHome;
     LoadFileRules;
-    FJoining := FConnection.ExecSQLScalar('select count(*) from NETEL_ACCOUNT_OPERATION ' +
-      'where PHASE in (''confirm'',''restore'')') > 0;
+    FJoining := FLocal.PendingOperationCount > 0;
     if FJoining then
       FStatus := '正在恢复账号状态';
   except
@@ -437,7 +348,7 @@ end;
  实现方法：读现有 Peer 身份表，不从传入文件立信。写入时间：2026-12-26 23:31。}
 function TNetelAccounts.TrustedKey(const APeerId: string): string;
 begin
-  Result := VarToStr(FConnection.ExecSQLScalar('select PUBLIC_KEY from P2P_PEER where PEER_ID=?', [APeerId]));
+  Result := FLocal.PeerKeyText(APeerId);
 end;
 
 {作用：加载本机账号签发密钥。使用位置：发出转出许可和签发名单。
@@ -453,8 +364,7 @@ function TNetelAccounts.SignerFor(const ARoster: TAccountRoster): TPeerIdentity;
 var
   AText: string;
 begin
-  AText := VarToStr(FConnection.ExecSQLScalar('select PROTECTED_SIGNING_KEY from NETEL_LOCAL_ACCOUNT_KEY ' +
-    'where ACCOUNT_ID=?', [ARoster.AccountId]));
+  AText := FLocal.ProtectedAccountKey(ARoster.AccountId);
   if AText = '' then
     raise EInvalidOpException.Create('此操作需要当前账号的管理设备');
   Result := TPeerIdentity.Create;
@@ -476,12 +386,10 @@ var
   AStored, AExisting: string;
   ACurrent: TAccountRoster;
 begin
-  AStored := VarToStr(FConnection.ExecSQLScalar('select PUBLIC_KEY from NETEL_ACCOUNT where ACCOUNT_ID=?',
-    [ARoster.AccountId]));
+  AStored := FLocal.AccountPublicKey(ARoster.AccountId);
   if (AStored <> '') and (AStored <> ARoster.PublicKey) then
     raise EInvalidOpException.Create('此账号已有不同的可信公钥');
-  AExisting := VarToStr(FConnection.ExecSQLScalar('select SIGNED_ROSTER from NETEL_ACCOUNT_ROSTER where ACCOUNT_ID=?',
-    [ARoster.AccountId]));
+  AExisting := FLocal.SignedRoster(ARoster.AccountId);
   if AExisting = ARoster.SignedText then
     Exit;
   if AExisting <> '' then
@@ -490,29 +398,19 @@ begin
     if (ACurrent.Generation <> ARoster.Generation) or (ACurrent.Revision >= ARoster.Revision) then
       raise EInvalidOpException.Create('名单版本冲突');
   end;
-  FConnection.ExecSQL('update or insert into NETEL_ACCOUNT (ACCOUNT_ID,ACCOUNT_NAME,PUBLIC_KEY) ' +
-    'values (?,?,?) matching (ACCOUNT_ID)', [ARoster.AccountId, ARoster.Name, ARoster.PublicKey]);
-  FConnection.ExecSQL('update or insert into NETEL_ACCOUNT_ROSTER ' +
-    '(ACCOUNT_ID,ROSTER_GENERATION,REVISION,SIGNED_ROSTER,EXPIRES_AT) values (?,?,?,?,?) matching (ACCOUNT_ID)',
-    [ARoster.AccountId, ARoster.Generation, ARoster.Revision, ARoster.SignedText, UnixToDateTime(ARoster.ExpiresAt)]);
-  FConnection.ExecSQL('delete from NETEL_ACCOUNT_DEVICE where ACCOUNT_ID=?', [ARoster.AccountId]);
+  FLocal.WriteAccount(ARoster.AccountId, ARoster.Name, ARoster.PublicKey);
+  FLocal.WriteRoster(ARoster.AccountId, ARoster.Generation, ARoster.Revision, ARoster.SignedText, UnixToDateTime(ARoster.ExpiresAt));
+  FLocal.ClearDevices(ARoster.AccountId);
   for ADevice in ARoster.Devices do
   begin
-    if FConnection.ExecSQLScalar('select count(*) from P2P_PEER where PEER_ID=?', [ADevice.PeerId]) = 0 then
-      FConnection.ExecSQL('insert into P2P_PEER (PEER_ID,PEER_NAME) values (?,?)', [ADevice.PeerId, ADevice.Name]);
-    AExisting := VarToStr(FConnection.ExecSQLScalar('select SIGNED_CERT from NETEL_DEVICE_CERT ' +
-      'where ACCOUNT_ID=? and CERTIFICATE_ID=?', [ARoster.AccountId, ADevice.CertificateId]));
+    if FLocal.PeerCount(ADevice.PeerId) = 0 then
+      FLocal.InsertPeer(ADevice.PeerId, ADevice.Name);
+    AExisting := FLocal.SignedCertificate(ARoster.AccountId, ADevice.CertificateId);
     if AExisting = '' then
-      FConnection.ExecSQL('insert into NETEL_DEVICE_CERT ' +
-        '(ACCOUNT_ID,PEER_ID,CERTIFICATE_ID,SIGNED_CERT,NOT_BEFORE,EXPIRES_AT) values (?,?,?,?,?,?)',
-        [ARoster.AccountId, ADevice.PeerId, ADevice.CertificateId, ADevice.Certificate,
-        UnixToDateTime(ADevice.JoinedAt), UnixToDateTime(ADevice.ExpiresAt)])
+      FLocal.InsertCertificate(ARoster.AccountId, ADevice.PeerId, ADevice.CertificateId, ADevice.Certificate, UnixToDateTime(ADevice.JoinedAt), UnixToDateTime(ADevice.ExpiresAt))
     else if AExisting <> ADevice.Certificate then
       raise EInvalidOpException.Create('设备证书编号冲突');
-    FConnection.ExecSQL('insert into NETEL_ACCOUNT_DEVICE ' +
-      '(PEER_ID,ACCOUNT_ID,CERTIFICATE_ID,JOINED_AT,ACCOUNT_ROLE) values (?,?,?,?,?)',
-      [ADevice.PeerId, ARoster.AccountId, ADevice.CertificateId,
-      UnixToDateTime(ADevice.JoinedAt), ADevice.Role]);
+    FLocal.InsertDevice(ADevice.PeerId, ARoster.AccountId, ADevice.CertificateId, UnixToDateTime(ADevice.JoinedAt), ADevice.Role);
   end;
 end;
 
@@ -537,14 +435,12 @@ var
   ASigner: TPeerIdentity;
   ARoster: TAccountRoster;
 begin
-  AAccount := VarToStr(FConnection.ExecSQLScalar('select ACCOUNT_ID from NETEL_ACCOUNT_DEVICE where PEER_ID=?',
-    [GUIDToString(FPeer.Id)]));
+  AAccount := FLocal.DeviceAccount(GUIDToString(FPeer.Id));
   if AAccount <> '' then
   begin
     try
-      FRoster := TAccountProof.ReadRoster(VarToStr(FConnection.ExecSQLScalar(
-        'select SIGNED_ROSTER from NETEL_ACCOUNT_ROSTER where ACCOUNT_ID=?', [AAccount])),
-        VarToStr(FConnection.ExecSQLScalar('select PUBLIC_KEY from NETEL_ACCOUNT where ACCOUNT_ID=?', [AAccount])));
+      FRoster := TAccountProof.ReadRoster(FLocal.SignedRoster(AAccount),
+        FLocal.AccountPublicKey(AAccount));
     except
       on EConvertError do
         raise ELocalAccountProofError.Create('本机账号名单或证书验签失败');
@@ -554,7 +450,7 @@ begin
     CheckLocalDevice(FRoster);
     Exit;
   end;
-  if FConnection.ExecSQLScalar('select count(*) from NETEL_LOCAL_ACCOUNT_KEY') <> 0 then
+  if FLocal.LocalKeyCount <> 0 then
     raise ELocalAccountProofError.Create('已有账号但本机归属缺失，请核对身份记录');
   ARoster := Default(TAccountRoster);
   CreateGUID(AId);
@@ -567,19 +463,15 @@ begin
     ASigner.Generate;
     ARoster.PublicKey := TAccountProof.KeyText(ASigner);
     TAccountProof.Issue(ARoster, ASigner, FPeer, ACCOUNT_DEVICE_MANAGER);
-    FConnection.StartTransaction;
-    try
-      SaveRoster(ARoster);
-      FConnection.ExecSQL('insert into NETEL_LOCAL_ACCOUNT_KEY (ACCOUNT_ID,PROTECTED_SIGNING_KEY) values (?,?)',
-        [ARoster.AccountId, TNetEncoding.Base64.EncodeBytesToString(ASigner.Protect(StringToGUID(ARoster.AccountId)))]);
-      FConnection.ExecSQL('insert into NETEL_LOCAL_IDENTITY (PEER_ID,HOME_ACCOUNT_ID) values (?,?)',
-        [GUIDToString(FPeer.Id), ARoster.AccountId]);
-      FConnection.Commit;
-      FRoster := ARoster;
-    except
-      FConnection.Rollback;
-      raise;
-    end;
+    FLocal.Transact(
+      procedure
+      begin
+        SaveRoster(ARoster);
+        FLocal.InsertAccountKey(ARoster.AccountId, TNetEncoding.Base64.EncodeBytesToString(ASigner.Protect(StringToGUID(ARoster.AccountId))));
+        FLocal.WriteHomeAccount(GUIDToString(FPeer.Id), ARoster.AccountId);
+      end);
+    FRoster := ARoster;
+
   finally
     ASigner.Free;
   end;
@@ -607,28 +499,22 @@ end;
  实现方法：把空 BLOB 和空值都按未收到设备确认处理。写入时间：2026-12-27 00:27。}
 function TNetelAccounts.HasPendingApproval: Boolean;
 begin
-  Result := FConnection.ExecSQLScalar('select count(*) from NETEL_ACCOUNT_PAIRING where ACCOUNT_ID=? and ' +
-    'DIRECTION=? and coalesce(octet_length(RECEIPT),0)=0 and REVISION>?', [FRoster.AccountId, PAIR_INCOMING, FRoster.Revision]) <> 0;
+  Result := FLocal.PendingPairCount(FRoster.AccountId, PAIR_INCOMING, FRoster.Revision) <> 0;
 end;
 
 {作用：提交当前名单版本。使用位置：账号名改动和导入。
  实现方法：成功提交账号和签名名单后才替换运行时快照。写入时间：2026-12-27 00:27。}
 procedure TNetelAccounts.CommitAccountName(const ARoster: TAccountRoster);
 begin
-  FConnection.StartTransaction;
-  try
-    if FConnection.ExecSQL('update NETEL_ACCOUNT_ROSTER set REVISION=?, SIGNED_ROSTER=? ' +
-      'where ACCOUNT_ID=? and REVISION=?', [ARoster.Revision, ARoster.SignedText,
-        ARoster.AccountId, FRoster.Revision]) <> 1 then
-      raise EInvalidOpException.Create('账号名单版本已变更，请重新打开账号页');
-    if FConnection.ExecSQL('update NETEL_ACCOUNT set ACCOUNT_NAME=? where ACCOUNT_ID=?',
-      [ARoster.Name, ARoster.AccountId]) <> 1 then
-      raise EInvalidOpException.Create('找不到本机账号');
-    FConnection.Commit;
-  except
-    FConnection.Rollback;
-    raise;
-  end;
+  FLocal.Transact(
+    procedure
+    begin
+      if FLocal.AdvanceRoster(ARoster.Revision, ARoster.SignedText, ARoster.AccountId, FRoster.Revision) <> 1 then
+        raise EInvalidOpException.Create('账号名单版本已变更，请重新打开账号页');
+      if FLocal.UpdateAccountName(ARoster.Name, ARoster.AccountId) <> 1 then
+        raise EInvalidOpException.Create('找不到本机账号');
+    end);
+
   FRoster := ARoster;
   Inc(FChatVersion);
 end;
@@ -719,30 +605,28 @@ begin
   end;
   ASigner := LoadSigner;
   try
-    FConnection.StartTransaction;
-    try
-      if AOp.Id <> '' then
+    FLocal.Transact(
+      procedure
       begin
-        AOp.Phase := 'cancel';
-        SaveOperation(AOp);
-      end;
-      if (AIndex >= 0) or (APair.Approval <> '') then
-      begin
-        if ARoster.Revision = High(Int64) then
-          raise EInvalidOpException.Create('名单版本已达到上限');
-        Inc(ARoster.Revision);
-        ARoster.SignedText := TAccountProof.SignRoster(ARoster, ASigner);
-        SaveRoster(ARoster);
-        if AIndex >= 0 then
-          QueueRevoke(ARoster, ARemoved, ASigner);
-        if APair.Approval <> '' then
-          QueueRevoke(ARoster, AWaiting, ASigner);
-      end;
-      FConnection.Commit;
-    except
-      FConnection.Rollback;
-      raise;
-    end;
+        if AOp.Id <> '' then
+        begin
+          AOp.Phase := 'cancel';
+          SaveOperation(AOp);
+        end;
+        if (AIndex >= 0) or (APair.Approval <> '') then
+        begin
+          if ARoster.Revision = High(Int64) then
+            raise EInvalidOpException.Create('名单版本已达到上限');
+          Inc(ARoster.Revision);
+          ARoster.SignedText := TAccountProof.SignRoster(ARoster, ASigner);
+          SaveRoster(ARoster);
+          if AIndex >= 0 then
+            QueueRevoke(ARoster, ARemoved, ASigner);
+          if APair.Approval <> '' then
+            QueueRevoke(ARoster, AWaiting, ASigner);
+        end;
+      end);
+
   finally
     ASigner.Free;
   end;
@@ -789,41 +673,28 @@ end;
 {作用：读取配对事务。使用位置：重试和验证配对文件。
  实现方法：按事务号读取申请、授权及已提交确认。写入时间：2026-12-26 23:31。}
 function TNetelAccounts.ReadPairing(const AId: string): TPairing;
-var
-  AQuery: TFDQuery;
 begin
   Result := Default(TPairing);
-  AQuery := TFDQuery.Create(nil);
-  try
-    AQuery.Connection := FConnection;
-    AQuery.SQL.Text := 'select ACCOUNT_ID,PEER_ID,DIRECTION,EXPIRES_AT,REVISION,JOIN_REQUEST,APPROVAL,RECEIPT ' +
-      'from NETEL_ACCOUNT_PAIRING where PAIR_ID=:ID';
-    AQuery.ParamByName('ID').AsString := AId;
-    AQuery.Open;
-    if AQuery.Eof then
-      Exit;
-    Result.Id := AId;
-    Result.AccountId := AQuery.Fields[0].AsString;
-    Result.PeerId := AQuery.Fields[1].AsString;
-    Result.Direction := AQuery.Fields[2].AsInteger;
-    Result.ExpiresAt := AQuery.Fields[3].AsLargeInt;
-    Result.Revision := AQuery.Fields[4].AsLargeInt;
-    Result.Request := AQuery.Fields[5].AsString;
-    Result.Approval := AQuery.Fields[6].AsString;
-    Result.Receipt := AQuery.Fields[7].AsString;
-  finally
-    AQuery.Free;
-  end;
+  var ARows := FLocal.Pairing(AId);
+  if Length(ARows) = 0 then
+    Exit;
+  var AStoredRow := ARows[0];
+  Result.Id := AId;
+  Result.AccountId := AStoredRow.Account;
+  Result.PeerId := AStoredRow.Peer;
+  Result.Direction := AStoredRow.Direction;
+  Result.ExpiresAt := AStoredRow.Expires;
+  Result.Revision := AStoredRow.Revision;
+  Result.Request := AStoredRow.Request;
+  Result.Approval := AStoredRow.Approval;
+  Result.Receipt := AStoredRow.Receipt;
 end;
 
 {作用：保存可恢复配对结果。使用位置：签发、接收和确认事务。
  实现方法：按事务身份写入原始签名材料。写入时间：2026-12-26 23:31。}
 procedure TNetelAccounts.SavePairing(const APair: TPairing);
 begin
-  FConnection.ExecSQL('update or insert into NETEL_ACCOUNT_PAIRING ' +
-    '(PAIR_ID,ACCOUNT_ID,PEER_ID,DIRECTION,EXPIRES_AT,REVISION,JOIN_REQUEST,APPROVAL,RECEIPT) ' +
-    'values (?,?,?,?,?,?,?,?,?) matching (PAIR_ID)', [APair.Id, APair.AccountId, APair.PeerId,
-    APair.Direction, APair.ExpiresAt, APair.Revision, APair.Request, APair.Approval, APair.Receipt]);
+  FLocal.WritePairing(APair.Id, APair.AccountId, APair.PeerId, APair.Direction, APair.ExpiresAt, APair.Revision, APair.Request, APair.Approval, APair.Receipt);
 end;
 
 {作用：生成定向加入申请。使用位置：目标电脑的设备管理页。
@@ -945,8 +816,7 @@ begin
         (TAccountProof.Id(Result, 'manager') <> GUIDToString(FPeer.Id)) or
         (TAccountProof.Text(Result, 'managerKey') <> FPeer.KeyText) then
         raise EInvalidOpException.Create('加入申请的设备、账号或管理设备不匹配');
-      AKnown := VarToStr(FConnection.ExecSQLScalar('select ACCOUNT_ID from NETEL_ACCOUNT_DEVICE where PEER_ID=?',
-        [AText]));
+      AKnown := FLocal.DeviceAccount(AText);
       if (AKnown <> '') and (AKnown <> FRoster.AccountId) and
         ((AKnown <> ASource.AccountId) or (ReadRoster(AKnown).PublicKey <> ASource.PublicKey)) then
         raise EInvalidOpException.Create('申请与原设备归属不匹配');
@@ -979,7 +849,7 @@ var
   APair: TPairing;
   ARoster: TAccountRoster;
   ASigner: TPeerIdentity;
-  AMax: Variant;
+  AMax: Int64;
 begin
   ARelease := ReadRequest(AData, APeer);
   try
@@ -1007,10 +877,8 @@ begin
     ARelease.Free;
   end;
   ARoster := Snapshot;
-  AMax := FConnection.ExecSQLScalar('select max(REVISION) from NETEL_ACCOUNT_PAIRING where ACCOUNT_ID=?',
-    [ARoster.AccountId]);
-  if not VarIsNull(AMax) and (Int64(AMax) > ARoster.Revision) then
-    ARoster.Revision := Int64(AMax);
+  if FLocal.TryPairRevision(ARoster.AccountId, AMax) and (AMax > ARoster.Revision) then
+    ARoster.Revision := AMax;
   ASigner := LoadSigner;
   try
     TAccountProof.Issue(ARoster, ASigner, APeer, ACCOUNT_DEVICE_MEMBER);
@@ -1109,21 +977,17 @@ begin
     AObject.Free;
   end;
   APair.Approval := AData;
-  FConnection.StartTransaction;
-  try
-    FConnection.ExecSQL('delete from NETEL_ACCOUNT_DEVICE where PEER_ID=? and ACCOUNT_ID=?',
-      [GUIDToString(FPeer.Id), FRoster.AccountId]);
-    SaveRoster(ARoster);
-    if VarToStr(FConnection.ExecSQLScalar('select ACCOUNT_ID from NETEL_ACCOUNT_DEVICE where PEER_ID=?',
-      [GUIDToString(FPeer.Id)])) <> ARoster.AccountId then
-      raise EInvalidOpException.Create('未能建立本机账号归属');
-    SavePairing(APair);
-    FConnection.Commit;
-    FRoster := ARoster;
-  except
-    FConnection.Rollback;
-    raise;
-  end;
+  FLocal.Transact(
+    procedure
+    begin
+      FLocal.DetachDevice(GUIDToString(FPeer.Id), FRoster.AccountId);
+      SaveRoster(ARoster);
+      if FLocal.DeviceAccount(GUIDToString(FPeer.Id)) <> ARoster.AccountId then
+        raise EInvalidOpException.Create('未能建立本机账号归属');
+      SavePairing(APair);
+    end);
+  FRoster := ARoster;
+
   Result := APair.Receipt;
   Inc(FChatVersion);
   ConnectionReady;
@@ -1180,25 +1044,23 @@ begin
     ARelease.Free;
   end;
   APair.Receipt := AData;
-  FConnection.StartTransaction;
-  try
-    // 主控可能已导入申请设备的独立账号，只释放已验证的那条原归属。
-    FConnection.ExecSQL('delete from NETEL_ACCOUNT_DEVICE where PEER_ID=? and ACCOUNT_ID=?',
-      [APair.PeerId, ASourceId]);
-    SaveRoster(ARoster);
-    SavePairing(APair);
-    FConnection.Commit;
-    FRoster := ARoster;
-  except
-    FConnection.Rollback;
-    raise;
-  end;
+  FLocal.Transact(
+    procedure
+    begin
+      // 主控可能已导入申请设备的独立账号，只释放已验证的那条原归属。
+      FLocal.DetachDevice(APair.PeerId, ASourceId);
+      SaveRoster(ARoster);
+      SavePairing(APair);
+    end);
+  FRoster := ARoster;
+
   Inc(FChatVersion);
   ConnectionReady;
 end;
 
 {$I Netel.AccountChat.inc}
 {$I Netel.AccountFriends.inc}
+{$I Netel.AccessGroups.inc}
 {$I Netel.AccountDelivery.inc}
 {$I Netel.AccountInvite.inc}
 {$I Netel.AccountRecovery.inc}

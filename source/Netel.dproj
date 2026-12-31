@@ -327,6 +327,10 @@
             <Form>NetelChatList</Form>
             <DesignClass>TFrame</DesignClass>
         </DCCReference>
+        <DCCReference Include="UI\Netel.AccessPage.pas">
+            <Form>NetelAccessPage</Form>
+            <DesignClass>TFrame</DesignClass>
+        </DCCReference>
         <DCCReference Include="UI\Netel.ContactList.pas">
             <Form>NetelContactList</Form>
             <DesignClass>TFrame</DesignClass>
@@ -352,6 +356,11 @@
         </DCCReference>
         <DCCReference Include="Netel.OwnerServices.pas"/>
         <DCCReference Include="Netel.Accounts.pas"/>
+        <DCCReference Include="UI\Netel.GrantScope.pas">
+            <Form>NetelGrantScope</Form>
+            <DesignClass>TFrame</DesignClass>
+        </DCCReference>
+        <DCCReference Include="UI\Netel.GroupChecklist.pas"/>
         <DCCReference Include="Netel.AccountProof.pas"/>
         <None Include="Netel.AccountChat.inc"/>
         <None Include="Netel.AccountInvite.inc"/>
@@ -449,6 +458,11 @@
         <DCCReference Include="Blog\P2P.Blog.Intf.pas"/>
         <DCCReference Include="Blog\P2P.Blog.Data.pas"/>
         <DCCReference Include="Blog\P2P.BlogPin.pas"/>
+        <DCCReference Include="Storage\MdNetelLocal.pas">
+            <Form>MdNetelLocal</Form>
+            <FormType>dfm</FormType>
+            <DesignClass>TDataModule</DesignClass>
+        </DCCReference>
         <DCCReference Include="Blog\P2P.Blog.Store.pas"/>
         <DCCReference Include="Blog\P2P.Blog.Service.pas"/>
         <DCCReference Include="Blog\P2P.Blog.Client.pas"/>

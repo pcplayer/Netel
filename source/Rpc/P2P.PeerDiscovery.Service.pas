@@ -178,7 +178,6 @@ begin
       (MakeCanonicalIPv4Address(APeer.Wan.IP) <> APeer.Wan.IP) then
       Continue;
     Result[ACount].PeerId := GUIDToString(APeer.Id);
-    Result[ACount].Name := Copy(APeer.Name, 1, 120);
     Result[ACount].IP := APeer.Wan.IP;
     Result[ACount].Port := APeer.Wan.Port;
     Inc(ACount);

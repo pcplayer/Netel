@@ -108,28 +108,66 @@
       Action = DeleteCategoryAction
       Caption = #21024#38500#20998#31867
     end
-    object VisibilityLabel: TLabel
+    object PublishCheck: TDaisyCheckBox
+      Left = 10
+      Top = 79
+      Width = 108
+      Height = 30
+      AutoFit = False
+      SizeKind = dzXS
+      Caption = #23545#22806#21457#24067
+      Hint = #19981#21246#36873#26102#20165#26412#26426#21487#35265#65292#36873#25321#33539#22260#21518#20445#23384#20998#31867
+      ShowHint = True
+      TabOrder = 6
+      OnChange = PublishChanged
+    end
+    inline CategoryVisibility: TNetelGrantScope
+      Left = 126
+      Top = 79
+      Width = 248
+      Height = 30
+      TabOrder = 7
+    end
+    object PrivateNote: TLabel
       Left = 10
       Top = 86
-      Width = 74
-      Height = 19
-      AutoSize = False
-      Caption = #21487#35265#24615
+      Caption = #20869#32622#31169#23494#20998#31867#65292#20165#26412#20154#22312#26412#26426#21487#35265#65292#19981#33021#23545#22806#21457#24067#12290
+      Visible = False
     end
-    object CategoryVisibility: TDaisySelect
-      Left = 85
-      Top = 79
-      Width = 185
-      Height = 28
-      SizeKind = dzXS
-      TabOrder = 6
-      TabStop = True
-      AutoFit = False
-      Items.Strings = (
-        #31169#23494
-        #35748#35777#22909#21451
-        #25152#26377#20154)
-      ItemIndex = 0
+    object GroupPanel: TPanel
+      Left = 464
+      Top = 6
+      Width = 546
+      Height = 104
+      BevelOuter = bvNone
+      TabOrder = 8
+      Visible = False
+      object GroupHint: TLabel
+        Align = alTop
+        AutoSize = False
+        Height = 23
+        Caption = #21246#36873#21518#20445#23384#20998#31867#65292#20219#19968#32452#22343#21487#38405#35835
+      end
+      object GroupRows: TDaisyTable
+        Align = alClient
+        AutoHeight = False
+        Bordered = True
+        CornerRadius = 0
+        HoverRows = True
+        ShowHeader = False
+        SizeKind = dzSM
+        TabStop = True
+        TabOrder = 0
+        Columns = <
+          item
+            Width = 48
+            Kind = ckCheckbox
+          end
+          item
+            Width = 0
+          end>
+        Rows = <>
+      end
     end
   end
   object AuthorSidebar: TPanel

@@ -12,7 +12,7 @@ uses
   P2P.Board.Data, Netel.Navigation, Netel.Content, Netel.ChatList, Netel.ContactList,
   Netel.ContactPage, Netel.PeerSpeed.Intf, Netel.ModuleMenu, Netel.BlogMenu, Netel.ToolsMenu, Netel.SettingsPage,
   P2P.BlogWriterFrame, P2P.BlogRemoteFrame, P2P.BlogSubscribersFrame, P2P.BlogPin,
-  Netel.SharesPage, Netel.IdentityPage, Netel.TransfersPage,
+  Netel.SharesPage, Netel.IdentityPage, Netel.AccessPage, Netel.TransfersPage,
   Netel.StablePage, Netel.PeerDatabasePage, Daisy.VCL.FormStyler, Vcl.Menus,
   Netel.Desktop.Service, Netel.Desktop.Viewer, Netel.Desktop.AccessPage,
   P2P.Desktop.Access, P2P.Desktop.Grants,
@@ -85,6 +85,7 @@ type
     procedure ChooseSelfFile;
     procedure AddSelectedPeer(ASender: TObject);
     procedure ImportSelectedKey(ASender: TObject);
+    procedure ShowGroups(ASender: TObject);
     procedure ShowIdentity(ASender: TObject);
     procedure ToggleContactSecurity(ASender: TObject);
     procedure ShowFriendRequests(ASender: TObject);
@@ -146,6 +147,7 @@ type
     FFriendProfileIndex: TDictionary<string, Integer>;
     FChatAvatarPictures: TObjectDictionary<string, TPicture>;
     FLastInvitation, FLastDeviceStatus: string;
+    FAccessPage: TNetelAccessPage;
     FIdentityForm: TNetelIdentityPage;
     FFriendFrame: TFriendRequestsFrame;
     FPeerDatabaseForm: TNetelPeerDatabasePage;
@@ -290,6 +292,7 @@ type
   public
     constructor Create(AOwner: TComponent); override;
     procedure StartCommunications(ACheckStartup: Boolean; const AAppVersion: string);
+    procedure BeforeDestruction; override;
     destructor Destroy; override;
   end;
 
@@ -426,6 +429,7 @@ begin
   FContactList.OutputPin := Self;
   FContactList.OnAddFriend := AddFriend;
   FContactList.OnShowRequests := ShowFriendRequests;
+  FContactList.OnShowGroups := ShowGroups;
   FContactList.OnShowIdentity := ShowIdentity;
   FContactList.OnOpenPrivate := OpenPrivate;
   FContactList.Rows.OnResolveAvatar := ResolveChatAvatar;
@@ -1614,11 +1618,10 @@ begin
   FToolsMenu.ChooseItem(2);
 end;
 
-{ Purpose: Shut down the background owner. Usage: Main form teardown.
-  Method: Unsubscribe and join before releasing any controls. }
-destructor TP2PMainForm.Destroy;
-var
-  AViewer: TNetelDesktopViewer;
+{作用：停止后台通讯。使用位置：主窗体退出。
+ 实现方法：先解绑回调并等待 Worker 释放数据模块，再让 VCL 取得 GlobalNameSpace 写锁。
+ 写入时间：2026-12-30 19:15。}
+procedure TP2PMainForm.BeforeDestruction;
 begin
   FClosing := True;
   if FDesktopHotKey and HandleAllocated then
@@ -1640,6 +1643,15 @@ begin
     FreeAndNil(FWorker);
     FServices := nil;
   end;
+  inherited BeforeDestruction;
+end;
+
+{作用：释放主窗体资源。使用位置：通讯线程结束后。
+ 实现方法：断开页面接线并释放窗体持有的对象。写入时间：2026-12-30 19:15（补注）。}
+destructor TP2PMainForm.Destroy;
+var
+  AViewer: TNetelDesktopViewer;
+begin
   FUiState.Free;
   if Assigned(FChatList) then
     FChatList.OutputPin := nil;
@@ -2617,6 +2629,19 @@ end;
 procedure TP2PMainForm.ShowIdentity(ASender: TObject);
 begin
   OpenIdentityPage('');
+end;
+
+{作用：直接显示好友分组。使用位置：联系人二级菜单。
+ 实现方法：复用右侧业务页，每次进入读取当前账号快照。写入时间：2026-12-30 00:18。}
+procedure TP2PMainForm.ShowGroups(ASender: TObject);
+begin
+  if not Assigned(FAccessPage) then
+  begin
+    FAccessPage := TNetelAccessPage.Create(Self);
+    Mount(FAccessPage, Content.PageHost);
+  end;
+  ActivatePage(FAccessPage);
+  FAccessPage.ShowFor(FWorker);
 end;
 
 {作用：打开身份页并按需导入公钥。使用位置：联系人模块。

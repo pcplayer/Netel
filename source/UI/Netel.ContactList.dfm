@@ -6,7 +6,7 @@
   object Toolbar: TPanel
     Align = alTop
     Width = 298
-    Height = 116
+    Height = 151
     BevelOuter = bvNone
     ParentBackground = False
     Color = 16250871
@@ -33,10 +33,22 @@
       ShowHint = True
       Style = dsSoft
     end
-    object IdentityButton: TDaisyButton
+    object GroupsButton: TDaisyButton
       Tag = 2
       Left = 8
       Top = 76
+      Width = 282
+      Height = 31
+      Anchors = [akLeft, akTop, akRight]
+      Caption = ''
+      Action = GroupsAction
+      ShowHint = True
+      Style = dsSoft
+    end
+    object IdentityButton: TDaisyButton
+      Tag = 3
+      Left = 8
+      Top = 111
       Width = 282
       Height = 31
       Anchors = [akLeft, akTop, akRight]
@@ -74,8 +86,14 @@
       Hint = #26597#30475#21644#22788#29702#22909#21451#30003#35831
       OnExecute = Choose
     end
-    object IdentityAction: TAction
+    object GroupsAction: TAction
       Tag = 2
+      Caption = #22909#21451#20998#32452
+      Hint = #31649#29702#25110#26597#30475#22909#21451#20998#32452#21450#25104#21592
+      OnExecute = Choose
+    end
+    object IdentityAction: TAction
+      Tag = 3
       Caption = #25105#30340#36523#20221
       Hint = #26597#30475#26412#26426#36523#20221#21644#23494#38053#20449#24687
       OnExecute = Choose

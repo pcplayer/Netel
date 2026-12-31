@@ -9,9 +9,15 @@ uses
 type
   TStableConnectionState = (scHandshaking, scReady, scResetting, scClosed);
 
+  TClosePath = record
+    LocalId, RemoteId: UInt64;
+    Endpoint, VerifiedSource: TPeerEndpoint;
+    SocketId: Cardinal;
+    ViaRelay: Boolean;
+  end;
+
   TStableConnectionStatus = record
     PeerId: string;
-    PeerName: string;
     RemoteBoot: string;
     Generation, RemoteGeneration: UInt64;
     Endpoint: TPeerEndpoint;
@@ -27,8 +33,8 @@ type
     procedure Initialize(const AEndpoint: TPeerEndpoint;
       const ADeliveredChannelsPool: IDeliveredChannelsPool = nil;
       ALocalSocketId: Cardinal = PRIMARY_SOCKET_ID);
-    procedure Configure(const ALocalId, AName, ABootId: string;
-      const APool: ICommDataPool; const AOutput: ICommSender; const ALocalPeer: IPeer = nil);
+    procedure Configure(const ALocalId, ABootId: string;
+      const APool: ICommDataPool; const AOutput: ICommSender);
     function GetEndpoint: TPeerEndpoint;
     function GetLocalSocketId: Cardinal;
     function UseVerifiedSource(AGeneration: UInt64; const ASource: TPeerEndpoint): Boolean;
@@ -69,6 +75,8 @@ type
     procedure Close;
     procedure FlushReliableOutput;
     function PendingSessionBusinessCount(ASessionId: UInt64): Integer;
+    function ReadClosePath(out APath: TClosePath): Boolean;
+    function CloseEpoch(ALocalId, ARemoteId: UInt64): Boolean;
     property Endpoint: TPeerEndpoint read GetEndpoint;
     property LocalSocketId: Cardinal read GetLocalSocketId;
     property State: TStableConnectionState read GetState;

@@ -116,6 +116,7 @@ type
   public
     constructor Create(AOwner: TComponent); override;
     procedure StartCommunications(const AConfig: string; ACheckStartup: Boolean);
+    procedure BeforeDestruction; override;
     destructor Destroy; override;
   end;
 
@@ -302,14 +303,19 @@ begin
   FPeerDatabaseForm.ShowFor(FWorker);
 end;
 
-{ Purpose: Shut down the background owner. Usage: Main form teardown.
-  Method: Unsubscribe and join before releasing any controls. }
-destructor TP2PMainForm.Destroy;
+{作用：停止后台通讯。使用位置：主窗体退出。
+ 实现方法：先解绑回调并等待 Worker 释放数据模块，再让 VCL 取得 GlobalNameSpace 写锁。
+ 写入时间：2026-12-30 19:15。}
+procedure TP2PMainForm.BeforeDestruction;
 begin
   FClosing := True;
-  SaveChatSelection;
-  FUiState.Free;
-  if FWorker <> nil then
+  try
+    SaveChatSelection;
+  except
+    on AError: Exception do
+      OutputDebugString(PChar(AError.Message));
+  end;
+  if Assigned(FWorker) then
   begin
     FWorker.OnView := nil;
     FWorker.OnError := nil;
@@ -318,6 +324,14 @@ begin
     FWorker.OnIncomingBoard := nil;
     FreeAndNil(FWorker);
   end;
+  inherited BeforeDestruction;
+end;
+
+{作用：释放主窗体资源。使用位置：通讯线程结束后。
+ 实现方法：断开页面接线并释放窗体持有的对象。写入时间：2026-12-30 19:15（补注）。}
+destructor TP2PMainForm.Destroy;
+begin
+  FUiState.Free;
   if Assigned(ConversationSidebar) then
     ConversationSidebar.OutputPin := nil;
   if Assigned(FFriendFrame) then

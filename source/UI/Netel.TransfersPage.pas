@@ -28,7 +28,7 @@ type
 implementation
 
 uses
-  System.SysUtils, System.UITypes, Vcl.Controls, Vcl.Dialogs, P2P.Connection.Intf, P2P.Application;
+  System.SysUtils, System.UITypes, Vcl.Controls, Vcl.Dialogs, P2P.Chat.Intf, P2P.Application;
 
 {$R *.dfm}
 

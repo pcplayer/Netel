@@ -94,6 +94,11 @@ type
     FSendWake: TEvent;
     FSendThread: TThread;
     FSendStopRequested: Integer;
+    FClosing: Integer; // Worker 发起，调度线程结束；两个路径表和过期队列只由调度线程维护。
+    FCloseDone: TEvent;
+    FClosePending: TDictionary<UInt64, TClosePath>;
+    FRecentCloses: TDictionary<UInt64, TClosePath>;
+    FCloseExpiry: TQueue<TPair<UInt64, UInt64>>;
     FSendCursor: Integer;
     FHandshakeStarted: TDictionary<string, THandshakeStart>;
     FPendingBusiness: TInterfaceList;
@@ -116,7 +121,6 @@ type
     FDiscoveryPort: Integer;
     FDiscoveryCandidates: TArray<TPeerEndpoint>;
     FLocalId: string;
-    FLocalPeer: IPeer;
     FPeerList: TPeerList;
     FBootId: string;
     FSendOutPin: ICommSender;
@@ -182,6 +186,10 @@ type
     procedure WaitForSendWork(AWait: Cardinal; ATimer: THandle);
     function WaitForSendSignal(AWait: Cardinal; ATimer: THandle): TWaitResult;
 
+    procedure SendClosePacket(const APath: TClosePath; const ARequest: ICommData = nil);
+    procedure AcceptClose(const AData: ICommData; const ABytes: TBytes; AOffset, ACount: Integer);
+    procedure DrainConnections;
+    procedure ExpireCloses;
     procedure StopSendLoop;
     function ResolvePeer(const AId: string;
       const AEndpoint: TPeerEndpoint): IPeer;
@@ -225,12 +233,13 @@ type
     function PendingBusinessCount: Integer;
     procedure ConfigureHeartbeats(AWanSeconds, ALanSeconds: Integer;
       const ADiscoveryIP: string; ADiscoveryPort: Word; AUseSharedSettings: Boolean = False);
-    procedure ConfigureConnectionHandshake(const ALocalId, AName,
-      ABootId: string);
+    procedure ConfigureConnectionHandshake(const ALocalId, ABootId: string);
     procedure AcceptNetworkData(const AData: ICommData;
       AFlushOutput: Boolean = False);
     procedure PumpConnectionControls(AMaxPerConnection: Integer);
     procedure ActivateConnectionPath;
+    procedure BeginDisconnect;
+    function WaitForDisconnect: Boolean;
     procedure ShutdownConnectionPath;
     procedure AddCandidateEndpoint(const AEndpoint: TPeerEndpoint);
     procedure AddObservedCandidate(const AEndpoint, AObserver: TPeerEndpoint);
@@ -270,6 +279,12 @@ uses
   P2P.StableFrames, P2P.StableDeliveryChannels, P2P.Settings;
 
 const
+  DISCONNECT_IDLE = 0;
+  DISCONNECT_PENDING = 1;
+  DISCONNECT_DONE = 2;
+  DISCONNECT_WAIT_MS = 500;
+  DISCONNECT_RETRY_MS = 200;
+  CLOSE_HISTORY_MS = 2000;
   NETWORK_RECEIVE_BATCH_LIMIT = 64;
   PENDING_BUSINESS_PUMP_BATCH_LIMIT = 64;
   HANDSHAKE_TIMEOUT_MS = 4000;
@@ -314,6 +329,10 @@ begin
 {$ENDIF}
   FClock := AClock;
   FSendWake := TEvent.Create(nil, False, False, '');
+  FCloseDone := TEvent.Create(nil, True, False, '');
+  FClosePending := TDictionary<UInt64, TClosePath>.Create;
+  FRecentCloses := TDictionary<UInt64, TClosePath>.Create;
+  FCloseExpiry := TQueue<TPair<UInt64, UInt64>>.Create;
   FConnections := TInterfaceList.Create;
   FNetworkInbound := TInterfaceList.Create;
   FNetworkInputOpen := True;
@@ -348,6 +367,10 @@ end;
 destructor TStableTransport.Destroy;
 begin
   ShutdownConnectionPath;
+  FCloseExpiry.Free;
+  FRecentCloses.Free;
+  FClosePending.Free;
+  FCloseDone.Free;
   FSendWake.Free;
   FCandidates.Free;
   FReadyPaths.Free;
@@ -668,11 +691,11 @@ end;
 procedure TStableTransport.ApplyConnectionStatus(const AStatus: TStableConnectionStatus);
 var
   ASelected, APrevious, AStored: TStableConnectionStatus;
-  AContact: TContact;
+  AContact: TConnectionPeer;
   APeer: IPeer;
   AKey: string;
   APath, ACurrentPath: TStablePeerPath;
-  AHadStatus, ASamePath, APathChanged, AChanged: Boolean;
+  AHadStatus, ASamePath, APathChanged: Boolean;
 begin
   ASelected := AStatus;
   AKey := EndpointKey(AStatus.Endpoint);
@@ -714,7 +737,6 @@ begin
     (EndpointKey(APrevious.Endpoint) <> EndpointKey(ASelected.Endpoint)) or
     (APrevious.StableReady <> ASelected.StableReady) or
     (ClassifyPath(APrevious) <> ClassifyPath(ASelected));
-  AChanged := APathChanged or (APrevious.PeerName <> ASelected.PeerName);
   FContacts.AddOrSetValue(ASelected.PeerId, ASelected);
   APeer := GetPeer(ASelected.PeerId);
   if Assigned(APeer) and ASelected.Online then
@@ -723,16 +745,15 @@ begin
     FOnPathSelected(ASelected);
   if AStatus.Online and ASelected.StableReady and not ASelected.ViaRelay and Assigned(FOnPeerObservation) then
     FOnPeerObservation(ASelected);
-  if ASelected.StableReady and (AChanged or (APrevious.ViaRelay and not ASelected.ViaRelay) or
+  if ASelected.StableReady and (APathChanged or (APrevious.ViaRelay and not ASelected.ViaRelay) or
     (EndpointKey(APrevious.ObservedEndpoint) <> EndpointKey(ASelected.ObservedEndpoint))) and
     Assigned(FOnPeerEndpoint) then
     FOnPeerEndpoint(ASelected);
-  if AChanged and not ASelected.Online and Assigned(FOnPeerClosed) then
+  if APathChanged and not ASelected.Online and Assigned(FOnPeerClosed) then
     FOnPeerClosed(ASelected.PeerId);
-  if AChanged and Assigned(FEvents) then
+  if APathChanged and Assigned(FEvents) then
   begin
     AContact.Id := ASelected.PeerId;
-    AContact.Name := ASelected.PeerName;
     AContact.Endpoint := ASelected.Endpoint;
     AContact.Online := ASelected.Online;
     FEvents.PeerChanged(AContact);
@@ -1349,6 +1370,8 @@ var
   AId: Cardinal;
   AWan: Boolean;
 begin
+  if TInterlocked.CompareExchange(FClosing, 0, 0) <> 0 then
+    Exit(nil);
   // 同一远端只发布一条业务路径。其他本地端口的来包不能接管该连接。
   Result := FindConnection(AEndpoint);
   if Assigned(Result) then
@@ -1373,8 +1396,7 @@ begin
   AConnection := FConnectionFactory.GetInstance as IStableConnection;
   AConnection.Initialize(AEndpoint, FDeliveredChannelsPool, AId);
   if FLocalId <> '' then
-    AConnection.Configure(FLocalId, FLocalPeer.Profile.Name, FBootId, FPool,
-      FSendOutPin, FLocalPeer);
+    AConnection.Configure(FLocalId, FBootId, FPool, FSendOutPin);
   AConnection.SetReceiveOutPin(FReceiveOutPin);
   {作用：把子 Connection 的 Peer 身份请求交给父 Stable。
    使用位置：Stable 初始化一条端点连接时。
@@ -1418,7 +1440,7 @@ begin
       if (ALocalSocketId <> 0) and (Result.LocalSocketId <> AId) then
         Result := nil;
     end
-    else if SocketAllowed(AId) and
+    else if (TInterlocked.CompareExchange(FClosing, 0, 0) = 0) and SocketAllowed(AId) and
       ((ALocalSocketId <> 0) or (AId = SelectSocketLocked(AEndpoint, AWan))) then
     begin
       FConnections.Add(AConnection);
@@ -1452,6 +1474,11 @@ begin
   FLastHelloAt := GetTickCount64 - HELLO_INTERVAL_MS;
   if FSendThread = nil then
   begin
+    FCloseDone.ResetEvent;
+    FClosePending.Clear;
+    FCloseExpiry.Clear;
+    FRecentCloses.Clear;
+    TInterlocked.Exchange(FClosing, DISCONNECT_IDLE);
     TInterlocked.Exchange(FSendStopRequested, SEND_STOP_NOT_REQUESTED);
     FSendThread := TThread.CreateAnonymousThread(
       {作用：运行统一发送循环。
@@ -1464,6 +1491,161 @@ begin
       end);
     FSendThread.FreeOnTerminate := False;
     FSendThread.Start;
+  end;
+end;
+
+{作用：进入只处理关闭报文的阶段。使用位置：正常退出，网络仍然可用时。
+ 实现方法：通知唯一调度线程接管关闭流程。写入时间：2026-12-31 00:22。}
+procedure TStableTransport.BeginDisconnect;
+begin
+  if Assigned(FSendThread) and (TInterlocked.CompareExchange(FClosing, DISCONNECT_PENDING, DISCONNECT_IDLE) = DISCONNECT_IDLE) then
+    FSendWake.SetEvent;
+end;
+
+{作用：限制退出等待时间。使用位置：通讯 Worker 正常退出。
+ 实现方法：所有路径共享完成事件，收发由独立调度线程继续推进。写入时间：2026-12-31 00:22。}
+function TStableTransport.WaitForDisconnect: Boolean;
+begin
+  Result := not Assigned(FSendThread) or (FCloseDone.WaitFor(DISCONNECT_WAIT_MS) = wrSignaled);
+end;
+
+{作用：投递连接级关闭控制包。使用位置：首次发送、重发及确认。
+ 实现方法：复用握手的封装路径和 UDP 队列，隔离单个路径的投递异常。写入时间：2026-12-31 00:22。}
+procedure TStableTransport.SendClosePacket(const APath: TClosePath; const ARequest: ICommData);
+var
+  AData: ICommData;
+  AContext: TCommContext;
+  AHeader: TConnectionHeader;
+begin
+  try
+    AData := FPool.Acquire;
+    AHeader.Version := ProtocolVersion;
+    AHeader.Kind := ConnectionClosePacket;
+    AData.Endpoint := APath.Endpoint;
+    if Assigned(ARequest) then
+    begin
+      // 按实际入站路径回复，路由被摘除后重复 CLOSE 仍能回到原中继或已验证直连源。
+      AHeader.Kind := ConnectionCloseAckPacket;
+      AData.Endpoint := ARequest.Endpoint;
+      AContext := Default(TCommContext);
+      AContext.BeforeConnection := True;
+      if ARequest.Context.ViaRelay then
+      begin
+        AContext.RelaySource := ARequest.Context.RelaySource;
+        AContext.RelayServer := ARequest.Context.RelayServer;
+      end;
+      AData.Context := AContext;
+    end;
+    AHeader.Target := APath.RemoteId;
+    AData.PushHeader(APath.LocalId, SizeOf(UInt64));
+    AData.SetConnectionHeader(AHeader, SizeOf(AHeader));
+    AData.LocalSocketId := APath.SocketId;
+    FSendOutPin.Send(AData);
+  except
+    on AError: Exception do
+      QueueConnectionTrace(FLocalId, 'connection.close_send_failed ' + AError.Message);
+  end;
+end;
+
+{作用：清理已确认关闭的代次。使用位置：正常调度轮次。
+ 实现方法：按到期顺序移除，仅保留短期重发确认所需的路径信息。写入时间：2026-12-31 00:22。}
+procedure TStableTransport.ExpireCloses;
+begin
+  while (FCloseExpiry.Count > 0) and (FCloseExpiry.Peek.Key <= GetTickCount64) do
+    FRecentCloses.Remove(FCloseExpiry.Dequeue.Value);
+end;
+
+{作用：验证请求或确认。使用位置：稳定层入站分派，早于创建新连接。
+ 实现方法：按双向代次、来源、本地端口和中继标志匹配，重复请求只重发确认。写入时间：2026-12-31 00:22。}
+procedure TStableTransport.AcceptClose(const AData: ICommData; const ABytes: TBytes;
+  AOffset, ACount: Integer);
+var
+  AHeader: TConnectionHeader;
+  ARemoteId: UInt64;
+  AConnection: IStableConnection;
+  APath: TClosePath;
+  ADuplicate: Boolean;
+begin
+  if ACount <> SizeOf(AHeader) + SizeOf(ARemoteId) then
+    Exit;
+  Move(ABytes[AOffset], AHeader, SizeOf(AHeader));
+  Move(ABytes[AOffset + SizeOf(AHeader)], ARemoteId, SizeOf(ARemoteId));
+  if (AHeader.Version <> ProtocolVersion) or (AHeader.Target = 0) or (ARemoteId = 0) then
+    Exit;
+  ADuplicate := False;
+  if AHeader.Kind = ConnectionCloseAckPacket then
+  begin
+    if not FClosePending.TryGetValue(AHeader.Target, APath) then
+      Exit;
+  end
+  else
+  begin
+    ADuplicate := FRecentCloses.TryGetValue(AHeader.Target, APath);
+    if not ADuplicate then
+    begin
+      AConnection := FindReceiveConnection(AData);
+      if not Assigned(AConnection) or not AConnection.ReadClosePath(APath) then
+        Exit;
+    end;
+  end;
+  if (APath.LocalId <> AHeader.Target) or (APath.RemoteId <> ARemoteId) or
+    (APath.SocketId <> Max(PRIMARY_SOCKET_ID, AData.LocalSocketId)) then
+    Exit;
+  if not (((APath.ViaRelay = AData.Context.ViaRelay) and
+    (APath.Endpoint.IP = AData.Endpoint.IP) and (APath.Endpoint.Port = AData.Endpoint.Port)) or
+    (not AData.Context.ViaRelay and (APath.VerifiedSource.Port <> 0) and
+    (APath.VerifiedSource.IP = AData.Endpoint.IP) and (APath.VerifiedSource.Port = AData.Endpoint.Port))) then
+    Exit;
+  if AHeader.Kind = ConnectionCloseAckPacket then
+  begin
+    FClosePending.Remove(AHeader.Target);
+    Exit;
+  end;
+  SendClosePacket(APath, AData);
+  if not ADuplicate and AConnection.CloseEpoch(AHeader.Target, ARemoteId) then
+  begin
+    FRecentCloses.Add(AHeader.Target, APath);
+    FCloseExpiry.Enqueue(TPair<UInt64, UInt64>.Create(GetTickCount64 + CLOSE_HISTORY_MS, AHeader.Target));
+  end;
+end;
+
+{作用：集中完成正常退出握手。使用位置：Stable 发送调度线程最后一轮。
+ 实现方法：快照锁外提交，持续消费关闭包，所有连接共用一次重试和一个期限。写入时间：2026-12-31 00:22。}
+procedure TStableTransport.DrainConnections;
+var
+  AConnections: TList<IStableConnection>;
+  AConnection: IStableConnection;
+  APath: TClosePath;
+  AStart, AElapsed: UInt64;
+  ARetried: Boolean;
+begin
+  AStart := GetTickCount64;
+  AConnections := CollectSendConnections;
+  try
+    for AConnection in AConnections do
+      if AConnection.ReadClosePath(APath) then
+      begin
+        FClosePending.AddOrSetValue(APath.LocalId, APath);
+        SendClosePacket(APath);
+      end;
+  finally
+    AConnections.Free;
+  end;
+  ARetried := False;
+  while (FClosePending.Count > 0) and
+    (TInterlocked.CompareExchange(FSendStopRequested, 0, 0) = SEND_STOP_NOT_REQUESTED) do
+  begin
+    AElapsed := GetTickCount64 - AStart;
+    if AElapsed >= DISCONNECT_WAIT_MS then
+      Break;
+    if not ARetried and (AElapsed >= DISCONNECT_RETRY_MS) then
+    begin
+      ARetried := True;
+      for APath in FClosePending.Values do
+        SendClosePacket(APath);
+    end;
+    if not PumpNetworkInput then
+      FSendWake.WaitFor(SEND_IDLE_WAIT_MS);
   end;
 end;
 
@@ -1497,6 +1679,19 @@ begin
         APoolCount := ReadRetainedPoolCount;
         AStart := TStopwatch.GetTimeStamp;
 {$ENDIF}
+        if TInterlocked.CompareExchange(FClosing, 0, 0) <> 0 then
+        begin
+          try
+            DrainConnections;
+          except
+            on AError: Exception do
+              QueueConnectionTrace(FLocalId, 'connection.close_failed ' + AError.Message);
+          end;
+          TInterlocked.Exchange(FClosing, DISCONNECT_DONE);
+          FCloseDone.SetEvent;
+          Break;
+        end;
+        ExpireCloses;
         AProgress := PumpNetworkInput;
 {$IFDEF STABLE_LOOPBACK_TRACE}
         AInputDone := TStopwatch.GetTimeStamp;
@@ -1819,28 +2014,24 @@ end;
 
 {作用：设置新 Connection 所需的本机握手身份。
  使用位置：后续栈组装，当前供独立网络交接诊断。
- 实现方法：验证 GUID、名称及网络输出 Pin，保存并同步配置已建对象和以后新建对象。
+ 实现方法：验证 GUID 及网络输出 Pin，保存并同步配置已建对象和以后新建对象。
  写入时间：2026-11-18 17:15。}
 procedure TStableTransport.ConfigureConnectionHandshake(
-  const ALocalId, AName, ABootId: string);
+  const ALocalId, ABootId: string);
 var
   AConnections: TList<IStableConnection>;
   AConnection: IStableConnection;
-  AProfile: TPeerProfile;
 begin
-  if (AName = '') or (FSendOutPin = nil) then
+  if FSendOutPin = nil then
     raise EArgumentException.Create('Invalid Stable connection output configuration');
   StringToGUID(ALocalId);
   StringToGUID(ABootId);
   FLocalId := ALocalId;
-  FLocalPeer := FPeerList.Ensure(ALocalId, Default(TPeerEndpoint), False);
-  AProfile.Name := AName;
-  FLocalPeer.UpdateProfile(AProfile, [pfName]);
   FBootId := ABootId;
   AConnections := CollectSendConnections;
   try
     for AConnection in AConnections do
-      AConnection.Configure(FLocalId, AName, FBootId, FPool, FSendOutPin, FLocalPeer);
+      AConnection.Configure(FLocalId, FBootId, FPool, FSendOutPin);
   finally
     AConnections.Free;
   end;
@@ -1869,6 +2060,14 @@ begin
   AStart := TStopwatch.GetTimeStamp;
 {$ENDIF}
   AData.BorrowPayload(ABytes, AOffset, ACount);
+  if (ACount >= SizeOf(AHeader)) and
+    (ABytes[AOffset + 1] in [ConnectionClosePacket, ConnectionCloseAckPacket]) then
+  begin
+    AcceptClose(AData, ABytes, AOffset, ACount);
+    Exit;
+  end;
+  if TInterlocked.CompareExchange(FClosing, 0, 0) <> 0 then
+    Exit;
   if (ACount >= SizeOf(AHeader)) and (ABytes[AOffset + 1] = STABLE_PROBE_KIND) then
   begin
     AcceptProbe(AData);
@@ -2288,6 +2487,11 @@ var
 begin
   if not FConnectionPathActive then
     raise EInvalidOpException.Create('Stable connection path is not active');
+  if TInterlocked.CompareExchange(FClosing, 0, 0) <> 0 then
+  begin
+    AData.DeliveryAccepted := False;
+    Exit;
+  end;
   if AData.Context.BeforeConnection and not AData.RequiresStable then
   begin
     AHeader.Version := ProtocolVersion;
@@ -2448,6 +2652,13 @@ begin
 {$IFEND}
   // 已建连接的 DataPacket 在当前调用内分派，禁止等待调度线程。
   AData.BorrowPayload(ABytes, AOffset, ACount);
+  case TInterlocked.CompareExchange(FClosing, 0, 0) of
+    DISCONNECT_PENDING:
+      if (ACount < SizeOf(TConnectionHeader)) or
+        not (ABytes[AOffset + 1] in [ConnectionClosePacket, ConnectionCloseAckPacket]) then
+        Exit;
+    DISCONNECT_DONE: Exit;
+  end;
   if (ACount >= SizeOf(TConnectionHeader)) and (ABytes[AOffset + 1] = DataPacket) then
   begin
     if (ABytes[AOffset] <> ProtocolVersion) or (ACount > CONNECTION_DATAGRAM_BUDGET_BYTES) then

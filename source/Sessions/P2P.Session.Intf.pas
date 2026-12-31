@@ -8,13 +8,13 @@ uses
 type
   ISessionApplication = interface
     ['{AFF10EA7-6792-48E6-AC12-99E713695522}']
-    procedure PeerChanged(const APeer: TContact);
+    procedure PeerChanged(const APeer: TConnectionPeer);
     function OpenChat(const APeerId, AChatId: string; AIsGroup: Boolean): Boolean;
   end;
 
   IFileSessionReceiver = interface
     ['{1C60643B-670E-4F32-A113-0E8B82A3B8F4}']
-    procedure FilePeerChanged(const APeer: TContact);
+    procedure FilePeerChanged(const APeer: TConnectionPeer);
     function OpenFileSession(const APeerId, ATransferId: string): Boolean;
     procedure Receive(const AData: ICommData);
   end;

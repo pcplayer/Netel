@@ -36,29 +36,14 @@ end;
  实现方法：从库中筛选已有公钥且未加入本账号的 Peer。写入时间：2026-12-27 01:31。}
 function TNetelAccounts.InvitationCandidates: TArray<TAccountContact>;
 var
-  AQuery: TFDQuery;
   AContact: TAccountContact;
 begin
   Result := nil;
-  AQuery := TFDQuery.Create(nil);
-  try
-    AQuery.Connection := FConnection;
-    AQuery.SQL.Text := 'select P.PEER_ID,P.PEER_NAME from P2P_PEER P ' +
-      'where P.PUBLIC_KEY is not null and char_length(P.PUBLIC_KEY)>0 and P.PEER_ID<>:local ' +
-      'and not exists (select 1 from NETEL_ACCOUNT_DEVICE D where D.PEER_ID=P.PEER_ID ' +
-      'and D.ACCOUNT_ID=:account) order by P.PEER_NAME,P.PEER_ID';
-    AQuery.Params[0].AsString := GUIDToString(FPeer.Id);
-    AQuery.Params[1].AsString := FRoster.AccountId;
-    AQuery.Open;
-    while not AQuery.Eof do
-    begin
-      AContact.Id := AQuery.Fields[0].AsString;
-      AContact.Name := AQuery.Fields[1].AsString;
-      Result := Result + [AContact];
-      AQuery.Next;
-    end;
-  finally
-    AQuery.Free;
+  for var AStoredRow in FLocal.InvitationPeers(GUIDToString(FPeer.Id), FRoster.AccountId) do
+  begin
+    AContact.Id := AStoredRow.Peer;
+    AContact.Name := AStoredRow.Name;
+    Result := Result + [AContact];
   end;
 end;
 

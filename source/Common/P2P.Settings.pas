@@ -55,7 +55,7 @@ type
       stNetelVpnPeer, stNetelVpnLocalIp, stNetelVpnPeerIp, stDatabasePath, stFirebirdLibrary,
       stChatIncomingBubbleVariant, stChatOutgoingBubbleVariant, stDesktopH264RateMode);
     TNumberSetting = (
-      siWanHeartbeatSeconds, siLanHeartbeatSeconds, siDiscoveryServerPort, siPort,
+      siWanHeartbeatSeconds, siLanHeartbeatSeconds, siDiscoveryServerPort, siDiscoveryServerPortCount, siPort,
       siRdpListenPort, siNetelVPort, siDesktopH264BitrateKbps, siDesktopH264Quality);
     TFlagSetting = (
       sbRelayServerEnabled, sbPeerListEnabled, sbConnectionLogEnabled, sbStableAnomalyLog,
@@ -153,6 +153,9 @@ type
       read GetText write SetText;
     [ConfigProperty('发现服务器的 UDP 端口，范围 1 至 65535')]
     property DiscoveryServerPort: Integer index Ord(siDiscoveryServerPort)
+      read GetNumber write SetNumber;
+    [ConfigProperty('发现服务器的 UDP 端口探测数量，含起点，范围 1 至 65535，最高端口 65535')]
+    property DiscoveryServerPortCount: Integer index Ord(siDiscoveryServerPortCount)
       read GetNumber write SetNumber;
     [ConfigProperty('本机显示名称，最多 120 个 UTF-8 字节')]
     property Name: string index Ord(stName)
@@ -270,6 +273,7 @@ begin
   FValues.Number[siWanHeartbeatSeconds] := 25;
   FValues.Number[siLanHeartbeatSeconds] := 300;
   FValues.Number[siDiscoveryServerPort] := DEFAULT_UDP_PORT;
+  FValues.Number[siDiscoveryServerPortCount] := 256;
   FValues.Text[stChatIncomingBubbleVariant] := 'Primary';
   FValues.Text[stChatOutgoingBubbleVariant] := 'Secondary';
   FValues.Number[siDesktopH264BitrateKbps] := DEFAULT_DESKTOP_H264_BITRATE_KBPS;
@@ -662,6 +666,9 @@ begin
     raise EArgumentException.Create('Invalid DiscoveryServerIP');
   if (AValues.Number[siDiscoveryServerPort] < 1) or (AValues.Number[siDiscoveryServerPort] > High(Word)) then
     raise EArgumentException.Create('Invalid DiscoveryServerPort');
+  if (AValues.Number[siDiscoveryServerPortCount] < 1) or
+    (AValues.Number[siDiscoveryServerPortCount] > High(Word)) then
+    raise EArgumentOutOfRangeException.Create('DiscoveryServerPortCount 须在 1 至 65535 之间');
   if (AValues.Text[stName] = '') or (TEncoding.UTF8.GetByteCount(AValues.Text[stName]) > FRIEND_PROFILE_NAME_MAX_BYTES) then
     raise EArgumentException.Create('Name must be between 1 and 120 UTF-8 bytes');
   if AValues.Text[stSlogan].Contains(#13) or AValues.Text[stSlogan].Contains(#10) or

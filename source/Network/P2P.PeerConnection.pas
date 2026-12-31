@@ -1,4 +1,4 @@
-unit P2P.PeerConnection;
+﻿unit P2P.PeerConnection;
 
 interface
 
@@ -8,7 +8,7 @@ uses
 type
   TPeerConnection = class
   public
-    Contact: TContact;
+    Contact: TConnectionPeer;
     StableReady: Boolean;
     InboundId: UInt64;
     OutboundId: UInt64;

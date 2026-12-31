@@ -17,7 +17,7 @@ type
 implementation
 
 uses
-  System.SysUtils, P2P.Connection.Intf, P2P.Stable.Intf;
+  System.SysUtils, P2P.Chat.Intf, P2P.Stable.Intf;
 
 {$R *.dfm}
 

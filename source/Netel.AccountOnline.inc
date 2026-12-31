@@ -15,45 +15,33 @@
  实现方法：老库只回填能通过原主控签名和本机密钥核对的唯一账号。写入时间：2026-12-28 02:50。}
 procedure TNetelAccounts.LoadHome;
 var
-  AQuery: TFDQuery;
   APeer, AId: string;
   AHome: TAccountRoster;
   AIndex: Integer;
 begin
   APeer := GUIDToString(FPeer.Id);
-  FHomeId := VarToStr(FConnection.ExecSQLScalar(
-    'select HOME_ACCOUNT_ID from NETEL_LOCAL_IDENTITY where PEER_ID=?', [APeer]));
+  FHomeId := FLocal.HomeAccount(APeer);
   if FHomeId <> '' then
     Exit;
-  AQuery := TFDQuery.Create(nil);
-  try
-    AQuery.Connection := FConnection;
-    AQuery.SQL.Text := 'select ACCOUNT_ID from NETEL_LOCAL_ACCOUNT_KEY';
-    AQuery.Open;
-    while not AQuery.Eof do
+  for var AStoredRow in FLocal.LocalAccounts do
+  begin
+    AId := AStoredRow;
+    AHome := ReadRoster(AId);
+    AIndex := AHome.FindDevice(APeer);
+    if (AIndex >= 0) and (AHome.Devices[AIndex].Role = ACCOUNT_DEVICE_MANAGER) and
+      (AHome.Devices[AIndex].PublicKey = FPeer.KeyText) then
     begin
-      AId := AQuery.Fields[0].AsString;
-      AHome := ReadRoster(AId);
-      AIndex := AHome.FindDevice(APeer);
-      if (AIndex >= 0) and (AHome.Devices[AIndex].Role = ACCOUNT_DEVICE_MANAGER) and
-        (AHome.Devices[AIndex].PublicKey = FPeer.KeyText) then
-      begin
-        if FHomeId <> '' then
-          raise ELocalAccountProofError.Create('本机独立账号不唯一，请核对原账号');
-        if AId <> FRoster.AccountId then
-          CheckTransferHistory(AHome);
-        SignerFor(AHome).Free;
-        FHomeId := AId;
-      end;
-      AQuery.Next;
+      if FHomeId <> '' then
+        raise ELocalAccountProofError.Create('本机独立账号不唯一，请核对原账号');
+      if AId <> FRoster.AccountId then
+        CheckTransferHistory(AHome);
+      SignerFor(AHome).Free;
+      FHomeId := AId;
     end;
-  finally
-    AQuery.Free;
   end;
   if FHomeId = '' then
     raise ELocalAccountProofError.Create('未找到本机独立账号，请核对原账号');
-  FConnection.ExecSQL('insert into NETEL_LOCAL_IDENTITY (PEER_ID,HOME_ACCOUNT_ID) values (?,?)',
-    [APeer, FHomeId]);
+  FLocal.WriteHomeAccount(APeer, FHomeId);
 end;
 
 {作用：核对老库的转出证明。使用位置：回填本机归属。
@@ -63,9 +51,7 @@ var
   ARequest, ARelease: TJSONObject;
   AText: string;
 begin
-  AText := VarToStr(FConnection.ExecSQLScalar('select first 1 JOIN_REQUEST from NETEL_ACCOUNT_PAIRING ' +
-    'where ACCOUNT_ID=? and DIRECTION=? and octet_length(RECEIPT)>0 order by EXPIRES_AT desc',
-    [AHome.AccountId, PAIR_OUTGOING]));
+  AText := FLocal.LatestJoinRequest(AHome.AccountId, PAIR_OUTGOING);
   ARequest := TAccountProof.Verify(AText, FPeer.KeyText, ACCOUNT_REQUEST);
   try
     ARelease := TAccountProof.Verify(TAccountProof.Text(ARequest, 'release'), AHome.PublicKey, ACCOUNT_RELEASE);
@@ -85,8 +71,7 @@ end;
  实现方法：仅使用本机标记关联的名称。写入时间：2026-12-28 02:50。}
 function TNetelAccounts.HomeName: string;
 begin
-  Result := VarToStr(FConnection.ExecSQLScalar('select ACCOUNT_NAME from NETEL_ACCOUNT where ACCOUNT_ID=?',
-    [FHomeId]));
+  Result := FLocal.AccountName(FHomeId);
 end;
 
 {作用：恢复本机主控。使用位置：已验证的撤销名单。
@@ -126,18 +111,15 @@ begin
   finally
     ASigner.Free;
   end;
-  FConnection.StartTransaction;
-  try
-    SaveRoster(ARoster);
-    SaveRoster(AHome);
-    FConnection.ExecSQL('update NETEL_ACCOUNT_OPERATION set PHASE=? where PHASE in (?,?)',
-      ['closed', 'confirm', 'begin']);
-    FConnection.ExecSQL('delete from NETEL_ACCOUNT_OPERATION where OP_ID=? and PHASE=?', [AOp.Id, 'restore']);
-    FConnection.Commit;
-  except
-    FConnection.Rollback;
-    raise;
-  end;
+  FLocal.Transact(
+    procedure
+    begin
+      SaveRoster(ARoster);
+      SaveRoster(AHome);
+      FLocal.CloseOperations('closed', 'confirm', 'begin');
+      FLocal.DeleteOperation(AOp.Id, 'restore');
+    end);
+
   FRoster := AHome;
   FJoining := False;
   FStatus := '已从 ' + ARoster.Name + ' 移除，已恢复本机账号 ' + AHome.Name;
@@ -165,21 +147,11 @@ end;
 {作用：恢复文件发送范围。使用位置：启动。
  实现方法：一次加载业务关联，传输时不逐块查询。写入时间：2026-12-28 02:50。}
 procedure TNetelAccounts.LoadFileRules;
-var
-  AQuery: TFDQuery;
 begin
-  AQuery := TFDQuery.Create(nil);
-  try
-    AQuery.Connection := FConnection;
-    AQuery.Open('select TRANSFER_ID,ACCOUNT_ID,SENDER_CERTIFICATE_ID,TARGET_CERTIFICATE_ID from NETEL_ACCOUNT_FILE_TARGET');
-    while not AQuery.Eof do
-    begin
-      FFileRules.Add(AQuery.Fields[0].AsString, AQuery.Fields[1].AsString +
-        AQuery.Fields[2].AsString + AQuery.Fields[3].AsString);
-      AQuery.Next;
-    end;
-  finally
-    AQuery.Free;
+  for var AStoredRow in FLocal.FileTargets do
+  begin
+    FFileRules.Add(AStoredRow.Transfer, AStoredRow.Account +
+      AStoredRow.SenderCert + AStoredRow.TargetCert);
   end;
 end;
 
@@ -189,9 +161,7 @@ procedure TNetelAccounts.BindFile(const AId, APeer, AToken: string);
 begin
   if (AToken = '') or (AToken <> DeviceToken(APeer)) then
     raise EInvalidOpException.Create('设备归属已变化，请重新选择');
-  FConnection.ExecSQL('insert into NETEL_ACCOUNT_FILE_TARGET ' +
-    '(TRANSFER_ID,ACCOUNT_ID,SENDER_CERTIFICATE_ID,TARGET_CERTIFICATE_ID) values (?,?,?,?)',
-    [AId, FRoster.AccountId, Copy(AToken, 39, 38), Copy(AToken, 77, 38)]);
+  FLocal.WriteFileTarget(AId, FRoster.AccountId, Copy(AToken, 39, 38), Copy(AToken, 77, 38));
   FFileRules.Add(AId, AToken);
 end;
 
@@ -221,45 +191,28 @@ end;
 {作用：读取在线事务。使用位置：控制消息处理。
  实现方法：按操作编号取回不可变的对端身份和签名材料。写入时间：2026-12-28 02:50。}
 function TNetelAccounts.Operation(const AId: string): TOperation;
-var
-  AQuery: TFDQuery;
 begin
   Result := Default(TOperation);
-  AQuery := TFDQuery.Create(nil);
-  try
-    AQuery.Connection := FConnection;
-    AQuery.Open('select PEER_ID,PEER_KEY,PHASE,EXPIRES_AT,PAYLOAD from NETEL_ACCOUNT_OPERATION where OP_ID=?',[AId]);
-    if AQuery.Eof then
-      Exit;
-    Result.Id := AId;
-    Result.Peer := AQuery.Fields[0].AsString;
-    Result.Key := AQuery.Fields[1].AsString;
-    Result.Phase := AQuery.Fields[2].AsString;
-    Result.Expires := AQuery.Fields[3].AsLargeInt;
-    Result.Data := AQuery.Fields[4].AsString;
-  finally
-    AQuery.Free;
-  end;
+  var ARows := FLocal.Operation(AId);
+  if Length(ARows) = 0 then
+    Exit;
+  var AStoredRow := ARows[0];
+  Result.Id := AId;
+  Result.Peer := AStoredRow.Peer;
+  Result.Key := AStoredRow.Key;
+  Result.Phase := AStoredRow.Phase;
+  Result.Expires := AStoredRow.Expires;
+  Result.Data := AStoredRow.Payload;
 end;
 
 {作用：读取在途控制任务。使用位置：启动和重试。
  实现方法：排除终态，收发双方按同一事务编号重放结果。写入时间：2026-12-28 02:50。}
 function TNetelAccounts.Operations: TArray<TOperation>;
-var
-  AQuery: TFDQuery;
 begin
   Result := nil;
-  AQuery := TFDQuery.Create(nil);
-  try
-    AQuery.Connection := FConnection;
-    AQuery.Open('select OP_ID from NETEL_ACCOUNT_OPERATION where PHASE not in (''closed'',''active'',''acked'')');
-    while not AQuery.Eof do
-    begin
-      Result := Result + [Operation(AQuery.Fields[0].AsString)];
-      AQuery.Next;
-    end;
-  finally
-    AQuery.Free;
+  for var AStoredRow in FLocal.PendingOperations do
+  begin
+    Result := Result + [Operation(AStoredRow)];
   end;
 end;
 
@@ -267,9 +220,7 @@ end;
  实现方法：更新后唤醒通讯线程下一次投递。写入时间：2026-12-28 02:50。}
 procedure TNetelAccounts.SaveOperation(const AOp: TOperation);
 begin
-  FConnection.ExecSQL('update or insert into NETEL_ACCOUNT_OPERATION ' +
-    '(OP_ID,PEER_ID,PEER_KEY,PHASE,EXPIRES_AT,PAYLOAD) values (?,?,?,?,?,?) matching (OP_ID)',
-    [AOp.Id, AOp.Peer, AOp.Key, AOp.Phase, AOp.Expires, AOp.Data]);
+  FLocal.StoreOperation(AOp.Id, AOp.Peer, AOp.Key, AOp.Phase, AOp.Expires, AOp.Data);
   FNextControl := 0;
 end;
 
@@ -597,7 +548,7 @@ begin
     end;
     SaveOperation(AOp);
     FPendingId := AId;
-    AName := VarToStr(FConnection.ExecSQLScalar('select PEER_NAME from P2P_PEER where PEER_ID=?',[APeer]));
+    AName := FLocal.PeerName(APeer);
     FPendingNote := AName + ' (' + Copy(APeer, 30, 8) + ') 邀请本机从 ' + FRoster.Name +
       ' 加入 ' + AInvite.AccountName;
     SendControl(ASend, APeer, AKey, AId, RESULT_RPC, 'pending', '');

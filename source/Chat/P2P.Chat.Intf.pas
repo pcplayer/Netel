@@ -3,9 +3,16 @@
 interface
 
 uses
-  System.SysUtils, P2P.Connection.Intf, P2P.Storage.Intf, P2P.Board.Data, P2P.GroupSecurity, mormot.core.base;
+  System.SysUtils, P2P.Comm.Intf, P2P.Storage.Intf, P2P.Board.Data, P2P.GroupSecurity, mormot.core.base;
 
 type
+  TContact = record
+    Id: string;
+    Name: string;
+    Endpoint: TPeerEndpoint;
+    Online: Boolean;
+  end;
+
   TChatInfo = record
     Id: string;
     Title: string;

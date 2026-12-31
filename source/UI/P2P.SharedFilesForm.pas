@@ -23,7 +23,7 @@ type
 implementation
 
 uses
-  System.SysUtils, P2P.Application, P2P.SharedFiles.Intf, P2P.FirebirdStore;
+  System.SysUtils, P2P.Application, P2P.SharedFiles.Intf;
 
 {$R *.dfm}
 
@@ -104,8 +104,6 @@ begin
        实现方法：本机操作访问 Firebird，远端操作登记完成回调。
        写入时间：2026-12-01 10:00。}
       procedure(const ACore: TP2PApplication)
-      var
-        APeer: TStoredPeer;
       begin
         try
           case AUpdate.Kind of
@@ -126,9 +124,8 @@ begin
               end;
           end;
           AUpdate.Shares := ACore.ReadShares;
-          for APeer in ACore.ReadPeerRows do
-            if GUIDToString(APeer.Id) <> ACore.Chat.LocalId then
-              AUpdate.Known := AUpdate.Known + [APeer];
+          if Assigned(ACore.Accounts) then
+            AUpdate.Groups := ACore.Accounts.AccessGroups;
           AUpdate.Contacts := ACore.Chat.Contacts;
         except
           on E: Exception do

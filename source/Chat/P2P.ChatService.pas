@@ -83,6 +83,7 @@ type
     procedure ReceiveGroup(const APeerId: string; const APayload: TBytes);
     procedure Restore;
     procedure SaveContact(const AChanged: TContact);
+    function ContactDisplayName(const AContact: TContact): string;
     function AttachmentChat(const AChatId, ADraftPeer: string; out ANewChat: Boolean): TChatInfo;
     function SendChatMessage(const AChat: TChatInfo; AMessage: TChatMessage;
       ANewChat: Boolean): Integer;
@@ -143,7 +144,7 @@ type
     function ReadVoice(const AChatId: string; ASequence: Int64): TBytes;
     function History(const AChatId: string; ABefore: Int64;
       ALimit: Integer): TArray<TChatMessage>;
-    procedure PeerChanged(const APeer: TContact);
+    procedure PeerChanged(const APeer: TConnectionPeer);
     function OpenChat(const APeerId, AChatId: string; AIsGroup: Boolean): Boolean;
     function GetReceiveInPin: ICommReceiver;
     property ReceiveInPin: ICommReceiver read GetReceiveInPin;
@@ -503,11 +504,34 @@ begin
   Result := FVersion;
 end;
 
+{作用：在业务层解析联系人显示名。使用位置：联系人快照和新建私聊。
+ 实现方法：优先采用已授权的好友资料，缺省沿用本地联系人名称或节点标识。写入时间：2026-12-30 21:36。}
+function TChatService.ContactDisplayName(const AContact: TContact): string;
+var
+  APeer: IPeer;
+begin
+  Result := '';
+  TMonitor.Enter(FProfilePeers);
+  try
+    FProfilePeers.TryGetValue(AContact.Id, APeer);
+  finally
+    TMonitor.Exit(FProfilePeers);
+  end;
+  if Assigned(APeer) then
+    Result := APeer.Profile.Name;
+  if Result = '' then
+    Result := AContact.Name;
+  if Result = '' then
+    Result := AContact.Id;
+end;
+
 { Purpose: Present contacts. Usage: The UI renders Peer choices.
   Method: Return a snapshot of the contact values. }
 function TChatService.Contacts: TArray<TContact>;
 begin
   Result := FContacts.Values.ToArray;
+  for var AI := 0 to High(Result) do
+    Result[AI].Name := ContactDisplayName(Result[AI]);
 end;
 
 {作用：保持收信排名独立于发信摘要。使用位置：会话快照。
@@ -620,7 +644,7 @@ begin
     raise EArgumentException.Create('Unknown Peer');
   Result := Default(TChatInfo);
   Result.Id := TDirectChatSession.SharedId(FId, APeerId);
-  Result.Title := AContact.Name;
+  Result.Title := ContactDisplayName(AContact);
   Result.Members := [FId, APeerId];
 end;
 
@@ -784,19 +808,22 @@ begin
         FSessions.ClosePeerChat(AChat.Id, AMember);
 end;
 
-{ Purpose: Update a known contact. Usage: Connection establishment or timeout.
-  Method: Refresh runtime state and persist changed names or endpoints. }
-procedure TChatService.PeerChanged(const APeer: TContact);
+{作用：合并连接状态与业务联系人。使用位置：会话层通知端点或在线状态变化。
+ 实现方法：只更新连接字段，保留已有资料，名称由好友资料流程维护。补注时间：2026-12-30 21:31。}
+procedure TChatService.PeerChanged(const APeer: TConnectionPeer);
 var
-  APrevious: TContact;
+  APrevious, AContact: TContact;
   AChanged: Boolean;
 begin
   AChanged := not FContacts.TryGetValue(APeer.Id, APrevious) or
-    (APrevious.Name <> APeer.Name) or (APrevious.Endpoint.IP <> APeer.Endpoint.IP) or
-    (APrevious.Endpoint.Port <> APeer.Endpoint.Port);
+    (APrevious.Endpoint.IP <> APeer.Endpoint.IP) or (APrevious.Endpoint.Port <> APeer.Endpoint.Port);
+  AContact := APrevious;
+  AContact.Id := APeer.Id;
+  AContact.Endpoint := APeer.Endpoint;
+  AContact.Online := APeer.Online;
   if AChanged then
-    SaveContact(APeer);
-  FContacts.AddOrSetValue(APeer.Id, APeer);
+    SaveContact(AContact);
+  FContacts.AddOrSetValue(APeer.Id, AContact);
   if APeer.Online and not APrevious.Online then
     SyncReady;
   if APrevious.Online and not APeer.Online and Assigned(FOnPeerOffline) then

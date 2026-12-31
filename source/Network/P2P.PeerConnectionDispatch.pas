@@ -4,7 +4,7 @@ interface
 
 uses
   System.SysUtils, System.Generics.Collections, P2P.Comm.Intf, P2P.Connection.Intf,
-  P2P.PeerConnection, P2P.Settings, P2P.Udp.Intf, P2P.Stable.Intf,
+  P2P.PeerConnection, P2P.Udp.Intf, P2P.Stable.Intf,
   P2P.Peer.Intf, P2P.PeerList;
 
 type
@@ -18,7 +18,6 @@ type
     FEvents: IConnectionReceiver;
     FStable: IStableControl;
     FLocalId: string;
-    FName: string;
     FBoot: string;
     FLastHello: UInt64;
     FFirstPump: Boolean;
@@ -33,7 +32,7 @@ type
     procedure SetOffline(APeer: TPeerConnection);
     procedure RotateInbound(APeer: TPeerConnection; AReplyTo: UInt64);
   public
-    constructor Create(const ASettings: TAppSettings; const AId: string);
+    constructor Create(const AEndpoints: array of TPeerEndpoint; const AId: string);
     destructor Destroy; override;
     function GetSendInPin: ICommSender;
     function GetReceiveInPin: ICommReceiver;
@@ -82,13 +81,18 @@ end;
  使用位置：应用组装时。
  实现方法：为每个配置端点创建连接记录与入站编号，并准备接口对象映射。
  写入时间：2026-11-18 00:58（补注）。}
-constructor TPeerConnectionDispatch.Create(const ASettings: TAppSettings;
-  const AId: string);
+constructor TPeerConnectionDispatch.Create(const AEndpoints: array of TPeerEndpoint; const AId: string);
 begin
   inherited Create;
   FPeers := TObjectList<TPeerConnection>.Create;
+  for var AEndpoint in AEndpoints do
+  begin
+    var APeer := TPeerConnection.Create;
+    FPeers.Add(APeer);
+    APeer.Contact.Endpoint := AEndpoint;
+    APeer.InboundId := NewConnectionId;
+  end;
   FLocalId := AId;
-  FName := ASettings.Name;
   FBoot := NewId;
   FFirstPump := True;
 end;
@@ -188,7 +192,7 @@ end;
 
 {作用：发送身份与连接协商报文。
  使用位置：周期 HELLO 或即时应答时。
- 实现方法：编码本地身份、启动编号、入站编号和名称。
+ 实现方法：编码本地身份、启动编号、入站编号和轮换应答。
  写入时间：2026-11-18 00:58（补注）。}
 procedure TPeerConnectionDispatch.SendHandshake(APeer: TPeerConnection;
   AKind: Byte; ATarget: UInt64);
@@ -202,7 +206,6 @@ begin
   AHeader.InboundId := APeer.InboundId;
   AHeader.RotationReply := APeer.RotationReply;
   AData := FPool.Acquire;
-  AData.SharePayload(TEncoding.UTF8.GetBytes(FName));
   if AKind in [StableHelloPacket, StableHelloAckPacket] then
   begin
     AVersion := StableVersion;
@@ -249,26 +252,22 @@ procedure TPeerConnectionDispatch.ReadHandshake(APeer: TPeerConnection;
   AKind: Byte; ATarget: UInt64; const APayload: TBytes);
 var
   AHeader: THandshakeHeader;
-  AId, ABoot, AName: string;
+  AId, ABoot: string;
   ARemoteId, AOldId: UInt64;
   AExisting: TPeerConnection;
   AIsReply: Boolean;
-  ANameOffset: Integer;
 begin
   if ((AKind in [HelloPacket, StableHelloPacket]) and (ATarget <> 0)) or
     ((AKind in [HelloAckPacket, StableHelloAckPacket]) and
     (ATarget <> APeer.InboundId)) then
     Exit;
-  ANameOffset := SizeOf(AHeader);
   if AKind in [StableHelloPacket, StableHelloAckPacket] then
   begin
-    if (FStable = nil) or (Length(APayload) <= ANameOffset) or
-      (APayload[ANameOffset] <> StableVersion) then
+    if (FStable = nil) or (Length(APayload) <> SizeOf(AHeader) + SizeOf(Byte)) or
+      (APayload[SizeOf(AHeader)] <> StableVersion) then
       Exit;
-    Inc(ANameOffset);
-  end;
-  if (Length(APayload) > ANameOffset + 120) or
-    not TryReadUtf8(APayload, ANameOffset, AName) then
+  end
+  else if Length(APayload) <> SizeOf(AHeader) then
     Exit;
   Move(APayload[0], AHeader, SizeOf(AHeader));
   AId := GUIDToString(AHeader.PeerId);
@@ -312,9 +311,8 @@ begin
       FStable.PeerReady(AId, DatagramBudget - HeaderSize, DatagramBudget);
       APeer.StableReady := True;
     end;
-    if not APeer.Contact.Online or (APeer.Contact.Name <> AName) then
+    if not APeer.Contact.Online then
     begin
-      APeer.Contact.Name := AName;
       APeer.Contact.Online := True;
       FEvents.PeerChanged(APeer.Contact);
     end;

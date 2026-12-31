@@ -7,11 +7,10 @@ uses
   P2P.Blog.Store;
 
 type
-  TBlogFriendAllowed = function(const APeerId: string; ARpcProof: UInt64): Boolean of object;
 
   IBlogJob = interface
     ['{227B18BE-344E-4BCB-95C2-EB9769DF7AAE}']
-    procedure Complete(AStore: TBlogStore; AFriendAllowed: TBlogFriendAllowed);
+    procedure Complete(AStore: TBlogStore);
   end;
 
   TBlogServiceQueue = class
@@ -24,7 +23,7 @@ type
     constructor Create(AWake: TEvent);
     destructor Destroy; override;
     function CreateService(const APeerId: string; ARpcProof: UInt64): IInterface;
-    procedure Pump(AStore: TBlogStore; AFriendAllowed: TBlogFriendAllowed);
+    procedure Pump(AStore: TBlogStore);
     procedure Stop;
   end;
 
@@ -48,7 +47,7 @@ type
   public
     constructor Create(const ARequest: TBlogQuery);
     destructor Destroy; override;
-    procedure Complete(AStore: TBlogStore; AFriendAllowed: TBlogFriendAllowed);
+    procedure Complete(AStore: TBlogStore);
     function WaitReply: TBlogReply;
   end;
 
@@ -88,12 +87,11 @@ end;
 
 {作用：执行或结束工作项。使用位置：通讯所有者轮询与停机。
  实现方法：执行未过期请求时核对当前好友权限并发布结果，任何失败都结束等待。写入时间：2026-12-01 16:34。}
-procedure TBlogJob.Complete(AStore: TBlogStore; AFriendAllowed: TBlogFriendAllowed);
+procedure TBlogJob.Complete(AStore: TBlogStore);
 begin
   try
     if Assigned(AStore) and (GetTickCount64 < FDeadline) then
-      FReply := AStore.Execute(FRequest, (FRequest.RpcProof <> 0) and
-        Assigned(AFriendAllowed) and AFriendAllowed(FRequest.PeerId, FRequest.RpcProof))
+      FReply := AStore.Execute(FRequest)
     else
       FReply.ErrorText := 'Blog request expired';
   except
@@ -161,7 +159,7 @@ end;
 
 {作用：处理入站 Blog 工作项。使用位置：通讯所有者轮询。
  实现方法：每轮只处理有限数量，所有数据库访问归当前线程。写入时间：2026-12-01 16:34。}
-procedure TBlogServiceQueue.Pump(AStore: TBlogStore; AFriendAllowed: TBlogFriendAllowed);
+procedure TBlogServiceQueue.Pump(AStore: TBlogStore);
 var
   AJob: IBlogJob;
   AIndex: Integer;
@@ -170,7 +168,7 @@ begin
   begin
     if FQueue.PopItem(AJob) <> wrSignaled then
       Exit;
-    AJob.Complete(AStore, AFriendAllowed);
+    AJob.Complete(AStore);
   end;
 end;
 
@@ -187,7 +185,7 @@ begin
     TMonitor.Exit(Self);
   end;
   while FQueue.PopItem(AJob) = wrSignaled do
-    AJob.Complete(nil, nil);
+    AJob.Complete(nil);
 end;
 
 {作用：记录来访者上下文。使用位置：RPC 请求工厂。

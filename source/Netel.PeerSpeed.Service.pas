@@ -14,11 +14,13 @@ type
     FCore: TP2PApplication;
     FPeer: string;
     FId: TGUID;
-    FProof, FDeadline, FReplyDeadline: UInt64;
+    FProof, FDeadline: UInt64;
     FPhase: TPhase;
     FBlock: Cardinal;
-    FFirstSample: Int64;
-    FElapsedUs: Cardinal;
+    FFirstSample, FWindowStart: UInt64;
+    FElapsedMs: Cardinal;
+    FWindowBlock: Cardinal;
+    FReceivedProgress: Boolean;
     FPending: TBytes;
     FComplete: TPeerSpeedComplete;
     function HasReply: Boolean;
@@ -38,21 +40,21 @@ type
 implementation
 
 uses
-  System.Diagnostics, System.Math, Winapi.Windows, mormot.crypt.core;
+  System.Math, Winapi.Windows, mormot.crypt.core;
 
 const
   BLOCK_BYTES = 32 * 1024;
   BLOCK_COUNT = 256;
   BLOCKS_PER_PUMP = 4;
-  REPLY_MS = 5000;
-  TEST_MS = 60000;
-  MICROSECONDS_PER_SECOND = 1000000;
+  READY_MS = 15000;
+  IDLE_MS = 120000;
+  MS_PER_SECOND = 1000;
   BYTES_PER_MB = 1000000;
 
 {$MINENUMSIZE 1}
 type
   TSpeedCommand = (scUpload = 1, scDownload = 2, scReady = 3, scData = 4,
-    scResult = 5, scBusy = 6);
+    scResult = 5, scBusy = 6, scProgress = 7);
   TSpeedHeader = packed record
     Command: TSpeedCommand;
     Id: TGUID;
@@ -99,7 +101,7 @@ begin
 end;
 
 {作用：初始化一轮测速。使用位置：本地发起或接受好友请求。
- 实现方法：锁定来源、请求编号和本地会话代次，记录等待与整轮期限。写入时间：2026-12-19 17:14。}
+ 实现方法：锁定来源、请求编号和本地会话代次，记录无进展期限。写入时间：2026-12-19 17:14。}
 procedure TNetelPeerSpeedService.Prepare(const APeer: string; const AId: TGUID; AProof: UInt64);
 var
   ANow: UInt64;
@@ -108,10 +110,10 @@ begin
   FPeer := APeer;
   FId := AId;
   FProof := AProof;
-  FReplyDeadline := ANow + REPLY_MS;
-  FDeadline := ANow + TEST_MS;
+  FDeadline := ANow + IDLE_MS;
   FBlock := 0;
-  FElapsedUs := 0;
+  FReceivedProgress := False;
+  FElapsedMs := 0;
 end;
 
 {作用：发起指定方向的测速。使用位置：主窗体的通讯命令。
@@ -146,7 +148,10 @@ begin
     Prepare(APeer, AId, AProof);
     FComplete := AComplete;
     if ADirection = psdUpload then
-      FPhase := spWaitReady
+    begin
+      FPhase := spWaitReady;
+      FDeadline := GetTickCount64 + READY_MS;
+    end
     else
       FPhase := spReceive;
   except
@@ -171,9 +176,9 @@ var
   ARate: Double;
 begin
   ARate := 0;
-  if (AOutcome = psoSuccess) and (FElapsedUs > 0) then
+  if (AOutcome = psoSuccess) and (FElapsedMs > 0) then
     ARate := (BLOCK_COUNT - 1) * BLOCK_BYTES / BYTES_PER_MB *
-      (MICROSECONDS_PER_SECOND / FElapsedUs);
+      (MS_PER_SECOND / FElapsedMs);
   AComplete := FComplete;
   FComplete := nil;
   FPending := nil;
@@ -184,18 +189,41 @@ begin
 end;
 
 {作用：累计已交付数据和测量时钟。使用位置：测速收包。
- 实现方法：只接收预期块号，用首末交付间隔结算。写入时间：2026-12-19 17:14。}
+ 实现方法：按有效交付分窗报告速率，用首末交付间隔结算。写入时间：2026-12-19 17:14。}
 procedure TNetelPeerSpeedService.ReceiveBlock(AIndex: Cardinal);
+var
+  ANow, AInterval: UInt64;
+  ARate: Double;
 begin
   if AIndex <> FBlock then
     Exit;
+  FDeadline := GetTickCount64 + IDLE_MS;
+  ANow := GetTickCount64;
   if FBlock = 0 then
-    FFirstSample := TStopwatch.GetTimeStamp;
+  begin
+    FFirstSample := ANow;
+    FWindowStart := ANow;
+    FWindowBlock := 0;
+    if not Assigned(FComplete) then
+      FCore.SessionNode.TrySendSpeedTest(FPeer, FProof, SpeedPacket(scProgress, FId, 0));
+  end;
   Inc(FBlock);
   if FBlock <> BLOCK_COUNT then
+  begin
+    AInterval := ANow - FWindowStart;
+    if AInterval >= MS_PER_SECOND then
+    begin
+      ARate := (AIndex - FWindowBlock) * BLOCK_BYTES * (MS_PER_SECOND / AInterval);
+      FWindowStart := ANow;
+      FWindowBlock := AIndex;
+      if Assigned(FComplete) then
+        FComplete(psoProgress, ARate / BYTES_PER_MB)
+      else
+        FCore.SessionNode.TrySendSpeedTest(FPeer, FProof, SpeedPacket(scProgress, FId, Round(ARate)));
+    end;
     Exit;
-  FElapsedUs := Max(Int64(1), Round((TStopwatch.GetTimeStamp - FFirstSample) *
-    (MICROSECONDS_PER_SECOND / TStopwatch.Frequency)));
+  end;
+  FElapsedMs := Max(Cardinal(1), Cardinal(ANow - FFirstSample));
   if Assigned(FComplete) then
     Finish(psoSuccess)
   else
@@ -240,21 +268,33 @@ begin
     Exit;
   end;
   if (FPhase = spIdle) or (APeer <> FPeer) or (AProof <> FProof) or
-    not IsEqualGUID(AHeader.Id, FId) or (ANow >= FDeadline) or
-    (not HasReply and (ANow >= FReplyDeadline)) then
+    not IsEqualGUID(AHeader.Id, FId) or (ANow >= FDeadline) then
     Exit;
   case ACommand of
     scReady:
       if FPhase = spWaitReady then
+      begin
+        FDeadline := ANow + IDLE_MS;
         FPhase := spSend;
+      end;
     scData:
       if FPhase = spReceive then
         ReceiveBlock(AHeader.Value);
+    scProgress:
+      if Assigned(FComplete) and (FPhase in [spSend, spWaitResult]) and
+        (FBlock > 0) and ((AHeader.Value > 0) or not FReceivedProgress) and
+        (AHeader.Value <= BLOCK_COUNT * BLOCK_BYTES) then
+      begin
+        FDeadline := ANow + IDLE_MS;
+        FReceivedProgress := True;
+        if AHeader.Value > 0 then
+          FComplete(psoProgress, AHeader.Value / BYTES_PER_MB);
+      end;
     scResult:
       if (FPhase = spWaitResult) and (AHeader.Value > 0) and
-        (AHeader.Value <= TEST_MS * 1000) then
+        (AHeader.Value <= (BLOCK_COUNT - 1) * IDLE_MS) then
       begin
-        FElapsedUs := AHeader.Value;
+        FElapsedMs := AHeader.Value;
         Finish(psoSuccess);
       end;
     scBusy:
@@ -276,6 +316,7 @@ begin
     if not FCore.SessionNode.TrySendSpeedTest(FPeer, FProof, FPending) then
       Exit;
     FPending := nil;
+    FDeadline := GetTickCount64 + IDLE_MS;
     Inc(FBlock);
     if FBlock = BLOCK_COUNT then
     begin
@@ -300,20 +341,26 @@ begin
     ANow := GetTickCount64;
     if FCore.SessionNode.SpeedTestProof(FPeer) <> FProof then
       Finish(psoDisconnected)
-    else if not HasReply and (ANow >= FReplyDeadline) then
-      Finish(psoNoReply)
     else if ANow >= FDeadline then
-      Finish(psoTimeout)
+    begin
+      if HasReply then
+        Finish(psoTimeout)
+      else
+        Finish(psoNoReply);
+    end
     else
       case FPhase of
         spSendReady:
           if FCore.SessionNode.TrySendSpeedTest(FPeer, FProof, SpeedPacket(scReady, FId, 0)) then
+          begin
+            FDeadline := ANow + IDLE_MS;
             FPhase := spReceive;
+          end;
         spSend:
           SendBlocks;
         spReport:
           if FCore.SessionNode.TrySendSpeedTest(FPeer, FProof,
-            SpeedPacket(scResult, FId, FElapsedUs)) then
+            SpeedPacket(scResult, FId, FElapsedMs)) then
             Finish(psoSuccess);
       end;
   except

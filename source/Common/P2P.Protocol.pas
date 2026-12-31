@@ -6,14 +6,18 @@ uses
   System.SysUtils;
 
 const
-  ProtocolVersion = 3;
+  ProtocolVersion = 4;
   HelloPacket = 1;
   HelloAckPacket = 2;
   DataPacket = 3;
   StablePacket = 4;
   StableHelloPacket = 5;
   StableHelloAckPacket = 6;
+  LanRequestPacket = 7;
+  LanResponsePacket = 8;
   ProbePacket = 10;
+  ConnectionClosePacket = 11;
+  ConnectionCloseAckPacket = 12;
   CHAT_TYPED_MARKER = 0;
   CHAT_IMAGE_MAX_BYTES = 240 * 1024;
   CHAT_IMAGE_MAX_DIMENSION = 1600;
@@ -66,6 +70,11 @@ type
     Target: UInt64;
   end;
 
+  TLanDiscoveryHeader = packed record
+    Connection: TConnectionHeader;
+    PeerId: TGUID;
+  end;
+
   THandshakeHeader = packed record
     PeerId: TGUID;
     BootId: TGUID;
@@ -93,6 +102,8 @@ type
     MemberCount: Byte;
   end;
 
+function TryReadLanDiscovery(const ABytes: TBytes; AOffset, ACount: Integer;
+  out AHeader: TLanDiscoveryHeader): Boolean;
 function VarIntSize(AId: UInt64): Integer;
 procedure WriteVarInt(AId: UInt64; out ABytes: array of Byte);
 function ReadVarInt(const ABytes: TBytes; out AId: UInt64; out ACount: Integer): Boolean;
@@ -110,6 +121,19 @@ function ReadChatVoicePacket(const ABytes: TBytes; var AOffset: Integer;
 function ChatVoiceDurationMs(const ABytes: TBytes): Integer;
 
 implementation
+
+{作用：读取固定长度的 LAN 请求或应答。使用位置：LAN 策略处理 UDP 队列。
+ 实现方法：校验缓冲区范围、协议版本、报文种类和节点标识。写入时间：2026-12-30 21:56。}
+function TryReadLanDiscovery(const ABytes: TBytes; AOffset, ACount: Integer;
+  out AHeader: TLanDiscoveryHeader): Boolean;
+begin
+  if (ACount <> SizeOf(AHeader)) or (AOffset < 0) or (AOffset > Length(ABytes) - ACount) then
+    Exit(False);
+  Move(ABytes[AOffset], AHeader, SizeOf(AHeader));
+  Result := (AHeader.Connection.Version = ProtocolVersion) and
+    (AHeader.Connection.Kind in [LanRequestPacket, LanResponsePacket]) and
+    not IsEqualGUID(AHeader.PeerId, TGUID.Empty);
+end;
 
 {作用：读取语音消息的单包边界。使用位置：入站校验和历史解码。
  实现方法：读取小端长度，返回包起点，调用方负责推进到下一帧。写入时间：2026-12-12 00:30。}

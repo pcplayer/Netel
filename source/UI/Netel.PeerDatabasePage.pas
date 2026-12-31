@@ -44,6 +44,7 @@ type
     FWorker: TCommWorker;
     FDefaultsLoaded: Boolean;
     FBusy: Boolean;
+    FUpdatingActions: Boolean;
     FSuccessStatus: string;
     procedure LoadServerDefaults;
     procedure BeginWork(const AStatus: string; const ASuccessStatus: string = '');
@@ -107,19 +108,32 @@ end;
  写入时间：2026-12-13 06:01。}
 procedure TNetelPeerDatabasePage.UpdateActions;
 var
-  AHasRow: Boolean;
+  AHasRow, AIsSuperNode: Boolean;
 begin
-  AHasRow := PeerData.Active and not PeerData.IsEmpty;
-  QueryAction.Enabled := not FBusy;
-  RefreshAction.Enabled := not FBusy;
-  IdentifyNodeAction.Enabled := not FBusy;
-  SaveNodeAction.Enabled := not FBusy;
-  LoadNodeAction.Enabled := not FBusy and AHasRow;
-  UnmarkNodeAction.Enabled := not FBusy and AHasRow and
-    PeerData.FieldByName('IS_SUPER_NODE').AsBoolean;
-  NodeIdEdit.Enabled := not FBusy;
-  NodeIPEdit.Enabled := not FBusy;
-  NodePortEdit.Enabled := not FBusy;
+  // 恢复控件更新时，PeerSource 可能同步触发 OnDataChange。
+  if FUpdatingActions then
+    Exit;
+  FUpdatingActions := True;
+  try
+    PeerData.DisableControls;
+    try
+      AHasRow := PeerData.Active and not PeerData.IsEmpty;
+      AIsSuperNode := AHasRow and PeerData.FieldByName('IS_SUPER_NODE').AsBoolean;
+    finally
+      PeerData.EnableControls;
+    end;
+    QueryAction.Enabled := not FBusy;
+    RefreshAction.Enabled := not FBusy;
+    IdentifyNodeAction.Enabled := not FBusy;
+    SaveNodeAction.Enabled := not FBusy;
+    LoadNodeAction.Enabled := not FBusy and AHasRow;
+    UnmarkNodeAction.Enabled := not FBusy and AIsSuperNode;
+    NodeIdEdit.Enabled := not FBusy;
+    NodeIPEdit.Enabled := not FBusy;
+    NodePortEdit.Enabled := not FBusy;
+  finally
+    FUpdatingActions := False;
+  end;
 end;
 
 {作用：更新所选记录的可用动作。使用位置：本地网格数据或光标变化。
@@ -200,10 +214,20 @@ end;
  实现方法：回填 GUID 与已知 WAN 端点，由用户确认后保存。
  写入时间：2026-12-13 06:01。}
 procedure TNetelPeerDatabasePage.LoadNodeActionExecute(ASender: TObject);
+var
+  APeerId, AIP, APort: string;
 begin
-  NodeIdEdit.Text := PeerData.FieldByName('PEER_ID').AsString;
-  NodeIPEdit.Text := PeerData.FieldByName('WAN_IP').AsString;
-  NodePortEdit.Text := PeerData.FieldByName('WAN_PORT').AsString;
+  PeerData.DisableControls;
+  try
+    APeerId := PeerData.FieldByName('PEER_ID').AsString;
+    AIP := PeerData.FieldByName('WAN_IP').AsString;
+    APort := PeerData.FieldByName('WAN_PORT').AsString;
+  finally
+    PeerData.EnableControls;
+  end;
+  NodeIdEdit.Text := APeerId;
+  NodeIPEdit.Text := AIP;
+  NodePortEdit.Text := APort;
   StatusLabel.Caption := '已载入所选 Peer，请核对地址后保存';
 end;
 
@@ -213,7 +237,12 @@ procedure TNetelPeerDatabasePage.UnmarkNodeActionExecute(ASender: TObject);
 var
   APeerId: string;
 begin
-  APeerId := PeerData.FieldByName('PEER_ID').AsString;
+  PeerData.DisableControls;
+  try
+    APeerId := PeerData.FieldByName('PEER_ID').AsString;
+  finally
+    PeerData.EnableControls;
+  end;
   BeginWork('正在取消超级节点标记…', '已取消所选 Peer 的超级节点标记');
   try
     FWorker.SetSuperNode(APeerId, Default(TPeerEndpoint), False, FinishWork);

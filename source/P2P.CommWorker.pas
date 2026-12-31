@@ -775,6 +775,7 @@ begin
           end;
         end;
       end; //while
+      ACore.NotifyDisconnect;
       ACore.SaveRuntimeParameters;
 {$IFDEF NETEL_RATE_TEST}
       ACore.SampleTestRates(ACore.Files.Snapshot, True);

@@ -27,8 +27,8 @@ var
   AProfile: TPeerProfile;
 begin
   if not IsManager or (Length(FRoster.Devices) <> 1) or HasPendingApproval or
-    (FConnection.ExecSQLScalar('select count(*) from NETEL_ACCOUNT_MESSAGE') <> 0) or
-    (FConnection.ExecSQLScalar('select count(*) from CHAT_MESSAGE') <> 0) then
+    (FLocal.AccountMessageCount <> 0) or
+    (FLocal.ChatMessageCount <> 0) then
     raise EInvalidOpException.Create('请在尚未使用的新安装上导入恢复包');
   ASigner := TPeerIdentity.Create;
   ADevice := nil;
@@ -59,29 +59,21 @@ begin
       raise EConvertError.Create('主控设备密钥和设备证书不匹配');
     if Result.AccountId = FRoster.AccountId then
       raise EInvalidOpException.Create('本机已经在使用恢复包里的账号');
-    AStored := VarToStr(FConnection.ExecSQLScalar('select CONTENT from APP_STATE where STATE_KEY=?',
-      ['netel-recovered-peer']));
+    AStored := FLocal.ReadAppState('netel-recovered-peer');
     if (AStored <> '') and (AStored <> AManager) then
       raise EInvalidOpException.Create('此安装已导入另一个主控设备');
-    FConnection.StartTransaction;
-    try
-      SaveRoster(Result);
-      FConnection.ExecSQL('update or insert into NETEL_LOCAL_ACCOUNT_KEY ' +
-        '(ACCOUNT_ID,PROTECTED_SIGNING_KEY) values (?,?) matching (ACCOUNT_ID)', [Result.AccountId,
-          TNetEncoding.Base64.EncodeBytesToString(ASigner.Protect(StringToGUID(Result.AccountId)))]);
-      FConnection.ExecSQL('update or insert into APP_STATE (STATE_KEY,CONTENT) values (?,?) matching (STATE_KEY)',
-        ['K:' + AManager, TNetEncoding.Base64.EncodeBytesToString(ADevice.Protect(StringToGUID(AManager)))]);
-      FConnection.ExecSQL('insert into NETEL_LOCAL_IDENTITY (PEER_ID,HOME_ACCOUNT_ID) values (?,?)',
-        [AManager, Result.AccountId]);
-      FConnection.ExecSQL('update or insert into APP_STATE (STATE_KEY,CONTENT) values (?,?) matching (STATE_KEY)',
-        ['L:' + AManager, EncodePeerProfile(AProfile)]);
-      FConnection.ExecSQL('update or insert into APP_STATE (STATE_KEY,CONTENT) values (?,?) matching (STATE_KEY)',
-        ['netel-recovered-peer', AManager]);
-      FConnection.Commit;
-    except
-      FConnection.Rollback;
-      raise;
-    end;
+    var ASaved := Result;
+    FLocal.Transact(
+      procedure
+      begin
+        SaveRoster(ASaved);
+        FLocal.RestoreAccountKey(ASaved.AccountId, TNetEncoding.Base64.EncodeBytesToString(ASigner.Protect(StringToGUID(ASaved.AccountId))));
+        FLocal.WriteAppState('K:' + AManager, TNetEncoding.Base64.EncodeBytesToString(ADevice.Protect(StringToGUID(AManager))));
+        FLocal.WriteHomeAccount(AManager, ASaved.AccountId);
+        FLocal.WriteAppState('L:' + AManager, EncodePeerProfile(AProfile));
+        FLocal.WriteAppState('netel-recovered-peer', AManager);
+      end);
+
   finally
     ADevice.Free;
     ASigner.Free;

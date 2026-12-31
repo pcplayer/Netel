@@ -696,7 +696,7 @@ begin
       Exit;
     end;
     // LAN 广播与应答始终只使用固定监听。
-    if (Length(AData) >= SizeOf(TConnectionHeader)) and (AData[1] in [7, 8]) then
+    if (Length(AData) >= SizeOf(TConnectionHeader)) and (AData[1] in [LanRequestPacket, LanResponsePacket]) then
       Exit;
   end;
 {$IFDEF STABLE_LOOPBACK_TRACE}
@@ -704,7 +704,7 @@ begin
 {$ENDIF}
 
   if (Length(AData) >= SizeOf(TConnectionHeader)) and
-    (AData[0] = ProtocolVersion) and (AData[1] in [7, 8]) then
+    (AData[0] = ProtocolVersion) and (AData[1] in [LanRequestPacket, LanResponsePacket]) then
   begin
     FLanPackets.PushItem(BData);
     Exit;

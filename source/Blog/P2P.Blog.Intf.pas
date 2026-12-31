@@ -6,6 +6,8 @@ uses
   System.SysUtils, mormot.core.base, P2P.Protocol;
 
 const
+  BLOG_PRIVATE_ID = '{E5B42011-A713-488C-8AD3-058234FC37F1}';
+  BLOG_PRIVATE_NAME = '私密（Private）';
   BLOG_PAGE_SIZE = 16;
   BLOG_CHUNK_BYTES = 9 * 1024;
   BLOG_MAX_BODY_BYTES = 256 * 1024;
@@ -20,11 +22,12 @@ type
     HasBlog, Subscribed, Blocked: Boolean;
   end;
 
-  TBlogVisibility = (bvPrivate = 0, bvAuthenticatedFriends = 1, bvEveryone = 2);
+  TBlogVisibility = (bvPrivate = 0, bvAuthenticatedFriends = 1, bvEveryone = 2, bvAccessGroups = 3);
 
   TBlogCategory = record
     Id, Name: string;
     Visibility: TBlogVisibility;
+    GroupIds: TArray<string>;
   end;
 
   TBlogSubscriber = record

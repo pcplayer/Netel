@@ -134,7 +134,9 @@ type
     FDiscoveryUntil, FDiscoveryNextProbeAt: UInt64;
     FDiscoveryCandidates: TArray<TPeerEndpoint>;
     FDiscoveryProbedCount: Integer;
-    FDiscoveryFirstPort, FDiscoveryNextPort: Integer;
+    FDiscoveryFirstPort, FDiscoveryNextPort, FDiscoveryLastPort: Integer;
+    FDiscoveryPortKey: string;
+    FDiscoverySavedPort: Word;
     FDiscoveryChecked: TArray<UInt64>;
     FDiscoveryThread: TThread;
     FDiscoveryProbeAccepted, FQueryUsesDiscovery: Boolean;
@@ -154,6 +156,7 @@ type
     FProfileNotices: TThreadedQueue<TProfileNotice>;
     FProfilePresence: TDictionary<string, string>;
     FSharedRequests: TThreadedQueue<TSharedDownload>;
+    FAccessRequests: TThreadedQueue<IInterface>;
     FShareSnapshot: TLocalShares;
     FUpdates: TUpdateClient;
     FPublisherChecked: Boolean;
@@ -193,10 +196,14 @@ type
     procedure QueueCachedWanPunch(const APeerId: TGUID; const AEndpoint: TPeerEndpoint);
     procedure QueueRelayPunchRefresh(const ARequest: TPunchRequest);
     procedure PumpCachedWanPunch;
+    function ResolveSubject(const APeer: string; AProof: UInt64): TAccessSubject;
+    function ResolveShareAccess(const APeer: string; AProof: UInt64): TShareAccess;
+    function RequestShareAccess(const APeer: string; AProof: UInt64): TShareAccess;
+    function GroupFileReady(const APeer, AId, AFolder, AName: string): Boolean;
+    procedure PumpAccessRequests;
     procedure PublishShares;
     function ShareSnapshot: TLocalShares;
     function QueueSharedDownload(const ARequest: TSharedDownload): Boolean;
-    function CanReadFriendBlog(const APeerId: string; ARpcProof: UInt64): Boolean;
     function CreateShareService(const APeerId: string; ARpcProof: UInt64): IInterface;
     function UpdateProof(const APeerId: string): UInt64;
     procedure SendUpdate(const ARequest: TSharedDownload);
@@ -232,7 +239,9 @@ type
     procedure PumpPortProbe(ANow: UInt64);
     procedure FinishPortProbe(ASelected: Cardinal);
     procedure ReleaseIdlePorts(ANow: UInt64);
-    procedure BeginDiscoveryBatch(ANow: UInt64);
+    procedure LoadDiscoveryPort;
+    procedure SaveDiscoveryPort;
+    procedure BeginDiscoveryBatch(ANow: UInt64; APreferredPort: Word = 0);
     procedure BeginDiscoveryProbe(const AConnection: IStableConnection);
     function ExchangeDiscoveryProbe(const ARequest: string): string;
     procedure TraceRelayOffer(const ATransactionId, APeerId: TGUID;
@@ -268,7 +277,7 @@ type
     function NeedsDirectSearch(const APeerId: string; APunchRefresh: Boolean = False): Boolean;
     function ExchangePeerList(const ARequest: string): string;
     procedure StartLanDiscoveryWindow;
-    procedure ObserveLanCandidate(const APeerId: TGUID; const AName: string;
+    procedure ObserveLanCandidate(const APeerId: TGUID;
       const AEndpoint: TPeerEndpoint);
     procedure StableDelivered(const AData: ICommData; APayloadOffset: Integer);
     function IdentityStateKey: string;
@@ -297,6 +306,7 @@ type
 {$ENDIF}
     function DiscoveryServerEndpoint: TPeerEndpoint;
     function WorkingParameters: TWorkingParameters;
+    procedure NotifyDisconnect;
     procedure SaveRuntimeParameters;
     function LocalProfile: TPeerProfile;
     property Settings: TAppSettings read GetSettings;
@@ -383,7 +393,6 @@ const
   LAN_DIRECTORY_SNAPSHOT_MS = 1000;
   RELAY_OBSERVATION_INTERVAL_MS = 5000;
   RELAY_OBSERVATION_RPC_MS = 1500;
-  DISCOVERY_PORT_COUNT = 64;
   LOCAL_PROBE_INTERVAL_MS = 600;
   LOCAL_PROBE_ATTEMPTS = 3;
   DISCOVERY_BATCH_SIZE = 8;
@@ -710,6 +719,11 @@ begin
     end;
     if Assigned(FAccounts) then
     begin
+      if Assigned(FBlog) then
+      begin
+        FBlog.Accounts := FAccounts;
+        FBlog.ResolveSubject := ResolveSubject;
+      end;
       FAccounts.OnRemovePeer := RemoveFriend;
       FChatNode.AllowDirect := FAccounts.DirectAllowed;
       FSessionNode.OnIntroduction := ReceiveIntroduction;
@@ -823,6 +837,10 @@ begin
   if Assigned(FFileNode) then
   begin
     FSharedRequests := TThreadedQueue<TSharedDownload>.Create(32, 0, 0);
+    FAccessRequests := TThreadedQueue<IInterface>.Create(16, 0, 0);
+    FFileNode.GroupFileReady := GroupFileReady;
+    if Assigned(FAccounts) then
+      FAccounts.OnGroupsRemoved := PublishShares;
     PublishShares;
   end;
   FStore.ResetAutoSuperNodes;
@@ -880,9 +898,10 @@ begin
   end;
   FDiscoveryBase.IP := Settings.DiscoveryServerIP;
   FDiscoveryBase.Port := Settings.DiscoveryServerPort;
+  FDiscoveryLastPort := Min(High(Word), Integer(FDiscoveryBase.Port) +
+    Settings.DiscoveryServerPortCount - 1);
 {$IF NOT (DEFINED(NETEL_RATE_TEST) OR DEFINED(RELEASE))}
-  FStack.UdpNode.ConfigureHandshakeTrace(FDiscoveryBase,
-    Min(High(Word), Integer(FDiscoveryBase.Port) + DISCOVERY_PORT_COUNT - 1), LogConnection);
+  FStack.UdpNode.ConfigureHandshakeTrace(FDiscoveryBase, FDiscoveryLastPort, LogConnection);
 {$IFEND}
   ADiscoveryEndpoint := FDiscoveryBase;
   if ADiscoveryEndpoint.IP <> '' then
@@ -894,8 +913,9 @@ begin
     if AEnablePeerListClient and Assigned(FPeerListRpc) then
     begin
       FDiscoveryTrustedPeer := TrustedDiscoveryPeer(APeers);
+      LoadDiscoveryPort;
       FDiscoveryNextPort := FDiscoveryBase.Port;
-      BeginDiscoveryBatch(GetTickCount64);
+      BeginDiscoveryBatch(GetTickCount64, FDiscoverySavedPort);
     end
     else
       FStableNode.AddCandidateEndpoint(ADiscoveryEndpoint);
@@ -997,13 +1017,6 @@ begin
       Result := FSessions.IsOnline(ASourcePeerId);
     end, 4, 32, AShareType, AShareFactory, ABlogType, ABlogFactory,
     AProfileType, AProfileFactory, ALanType, ALanFactory, AProbeType, AProbeFactory);
-end;
-
-{作用：检查来访者能否读取好友分类。使用位置：通讯所有者执行 Blog 请求时。
- 实现方法：同时核对入站请求的当前会话认证证明与本机的好友关系。写入时间：2026-12-07 00:52。}
-function TP2PApplication.CanReadFriendBlog(const APeerId: string; ARpcProof: UInt64): Boolean;
-begin
-  Result := FSessionNode.MatchesRpcProof(APeerId, ARpcProof) and FChatNode.IsProfilePeer(APeerId);
 end;
 
 {作用：创建单次好友资料服务。使用位置：已在线来源的 RPC 请求。
@@ -1207,6 +1220,128 @@ begin
   FBlogClient.BeginQuery(FPeerListRpc, AQuery, ADone);
 end;
 
+type
+  TGroupRequest = class(TInterfacedObject)
+    Peer: string;
+    Proof: UInt64;
+    Done: TEvent;
+    Access: TShareAccess;
+    destructor Destroy; override;
+  end;
+
+{作用：释放查询事件。使用位置：工作池与通讯线程均放弃引用后。
+ 实现方法：请求独立持有等待句柄，允许调用方提前超时。写入时间：2026-12-29 20:14。}
+destructor TGroupRequest.Destroy;
+begin
+  Done.Free;
+  inherited;
+end;
+
+{作用：核对当次会话的账号归属。使用位置：博客和共享鉴权。
+ 实现方法：只接受当前证明对应的公钥，账号异常拒绝好友和分组访问。写入时间：2026-12-29 20:14。}
+function TP2PApplication.ResolveSubject(const APeer: string; AProof: UInt64): TAccessSubject;
+var
+  AKey: string;
+begin
+  Result := Default(TAccessSubject);
+  if Assigned(FAccounts) and (AProof <> 0) and (FSessionNode.DesktopProof(APeer, AKey) = AProof) then
+    try
+      Result := FAccounts.AccessSubject(APeer, AKey);
+    except
+      on AError: Exception do
+        LogConnection('access.subject_failed ' + AError.ClassName);
+    end;
+end;
+
+{作用：取得来访账号的好友关系和分组。使用位置：通信线程。
+ 实现方法：复用当前会话主体，只有有效好友账号才能取得组列表。写入时间：2026-12-30 01:28。}
+function TP2PApplication.ResolveShareAccess(const APeer: string; AProof: UInt64): TShareAccess;
+var
+  ASubject: TAccessSubject;
+begin
+  Result := Default(TShareAccess);
+  ASubject := ResolveSubject(APeer, AProof);
+  Result.FriendAccount := ASubject.Link <> '';
+  if Result.FriendAccount then
+    try
+      Result.Groups := FAccounts.MemberGroups(ASubject);
+    except
+      on AError: Exception do
+        LogConnection('access.groups_failed ' + AError.ClassName);
+    end;
+end;
+
+{作用：取得单次共享请求的授权。使用位置：RPC 工作池。
+ 实现方法：存在受限目录时向通信线程查询，超时只允许公开资源。写入时间：2026-12-30 01:28。}
+function TP2PApplication.RequestShareAccess(const APeer: string; AProof: UInt64): TShareAccess;
+var
+  AItem: TLocalShare;
+  AJob: TGroupRequest;
+  ARef: IInterface;
+begin
+  Result := Default(TShareAccess);
+  if (AProof = 0) or not Assigned(FAccounts) then
+    Exit;
+  for AItem in ShareSnapshot do
+    if AItem.Scope in [ssFriends, ssAccessGroups] then
+    begin
+      AJob := TGroupRequest.Create;
+      ARef := AJob;
+      AJob.Peer := APeer;
+      AJob.Proof := AProof;
+      AJob.Done := TEvent.Create(nil, True, False, '');
+      if (FAccessRequests.PushItem(ARef) = wrSignaled) and (AJob.Done.WaitFor(1500) = wrSignaled) then
+        Result := AJob.Access;
+      Exit;
+    end;
+end;
+
+{作用：交付本次共享权限结果。使用位置：共享轮询。
+ 实现方法：仅通讯所有者读账号库，事件发布后不再改动结果。写入时间：2026-12-29 20:14。}
+procedure TP2PApplication.PumpAccessRequests;
+var
+  ARef: IInterface;
+  AJob: TGroupRequest;
+begin
+  if FAccessRequests.PopItem(ARef) <> wrSignaled then
+    Exit;
+  AJob := ARef as TGroupRequest;
+  try
+    AJob.Access := ResolveShareAccess(AJob.Peer, AJob.Proof);
+  finally
+    AJob.Done.SetEvent;
+  end;
+end;
+
+{作用：复核共享文件权限。使用位置：发送调度和续传。
+ 实现方法：用当前会话、原共享编号和路径重新核对。写入时间：2026-12-29 20:14。}
+function TP2PApplication.GroupFileReady(const APeer, AId, AFolder, AName: string): Boolean;
+var
+  AKey: string;
+  AShare: TLocalShare;
+  AProof: UInt64;
+begin
+  AProof := FSessionNode.DesktopProof(APeer, AKey);
+  if AId = '' then
+  begin
+    // 旧版未记录目录编号的任务不可继承原 Peer 名单。更新服务另行验证签名缓存。
+    for AShare in FShareSnapshot do
+      if (AShare.Folder = AFolder) and (AShare.Scope = ssPublic) then
+        Exit(True);
+    Result := False;
+    if (AName = UpdateFile) and (UpdateProof(APeer) <> 0) then
+      try
+        Result := SameText(UpdateFolder(TUpdatePackage.Parse(CachedTicket, 0).Digest), AFolder);
+      except
+        on AError: Exception do
+          LogConnection('update.resume_failed ' + AError.ClassName);
+      end;
+    Exit;
+  end;
+  Result := TSharedFilesService.FindAllowed(FShareSnapshot, AId,
+    ResolveShareAccess(APeer, AProof), AShare) and (AShare.Folder = AFolder);
+end;
+
 {作用：发布已提交的共享配置。使用位置：启动及共享配置变更后。
  实现方法：在锁外读库，用短锁替换供 RPC 工厂读取的快照。
  写入时间：2026-12-01 10:00。}
@@ -1245,7 +1380,8 @@ end;
 function TP2PApplication.CreateShareService(const APeerId: string; ARpcProof: UInt64): IInterface;
 begin
   Result := TSharedFilesService.Create(ShareSnapshot, APeerId, ARpcProof,
-    (ARpcProof <> 0) and FChatNode.IsProfilePeer(APeerId), QueueSharedDownload, FAppVersion);
+    RequestShareAccess(APeerId, ARpcProof), (ARpcProof <> 0) and FChatNode.IsProfilePeer(APeerId),
+    QueueSharedDownload, FAppVersion);
 end;
 
 {作用：把远端请求送给文件任务所有者。使用位置：下载 RPC。
@@ -1263,17 +1399,16 @@ begin
 end;
 
 {作用：持久化一个共享。使用位置：共享管理窗口。
- 实现方法：校验名称、路径及范围，保存指定好友的唯一 GUID 集合并发布。}
+ 实现方法：校验名称、路径及范围，仅发布公开、好友账号或好友分组范围。}
 procedure TP2PApplication.SaveShare(const AShare: TLocalShare);
 var
   AItem: TLocalShare;
-  APeer, APeerId: string;
   AChar: Char;
   AGuard: TSharedFilePath;
-  AUnique: TList<string>;
+  AOwner: string;
 begin
   AItem := AShare;
-  if not (AItem.Scope in [ssPublic, ssFriends, ssSelectedFriends]) then
+  if not (AItem.Scope in [ssPublic, ssFriends, ssAccessGroups]) then
     raise EArgumentException.Create('请选择共享范围');
   AItem.Name := Trim(AShare.Name);
   if (AItem.Name = '') or (Length(AItem.Name) > 120) then
@@ -1298,29 +1433,17 @@ begin
       else
         raise;
   end;
-  AItem.Peers := nil;
-  if AItem.Scope = ssSelectedFriends then
+  if AItem.Scope <> ssAccessGroups then
+    AItem.GroupIds := nil;
+  AOwner := '';
+  if AItem.Scope = ssAccessGroups then
   begin
-    if Length(AShare.Peers) = 0 then
-      raise EArgumentException.Create('请至少选择一名好友');
-    AUnique := TList<string>.Create;
-    try
-      for APeer in AShare.Peers do
-      begin
-        if not ValidId(APeer) then
-          raise EArgumentException.Create('许可 Peer 编号无效');
-        APeerId := GUIDToString(StringToGUID(APeer));
-        if not FChatNode.IsProfilePeer(APeerId) then
-          raise EArgumentException.Create('指定的 Peer 已不在好友列表，请刷新后重选');
-        if not AUnique.Contains(APeerId) then
-          AUnique.Add(APeerId);
-      end;
-      AItem.Peers := AUnique.ToArray;
-    finally
-      AUnique.Free;
-    end;
+    if Assigned(FAccounts) then
+      AOwner := FAccounts.AccessOwner;
+    if AOwner = '' then
+      raise EInvalidOpException.Create('当前账号无法授权群组');
   end;
-  FStore.SaveShare(AItem);
+  FStore.SaveShare(AItem, AOwner);
   PublishShares;
 end;
 
@@ -1418,17 +1541,17 @@ var
 begin
   if not Assigned(FSharedRequests) then
     Exit;
+  PumpAccessRequests;
   if FSharedRequests.PopItem(ARequest) = wrSignaled then
   begin
     if ARequest.UpdateDigest <> '' then
       SendUpdate(ARequest)
     else if FSessions.IsOnline(ARequest.PeerId) and
-      TSharedFilesService.FindAllowed(FShareSnapshot, ARequest.PeerId, ARequest.ShareId,
-        FSessionNode.MatchesRpcProof(ARequest.PeerId, ARequest.RpcProof) and
-        FChatNode.IsProfilePeer(ARequest.PeerId), AShare) and
+      TSharedFilesService.FindAllowed(FShareSnapshot, ARequest.ShareId,
+        ResolveShareAccess(ARequest.PeerId, ARequest.RpcProof), AShare) and
       (AShare.Folder = ARequest.Folder) then
       try
-        FFileNode.SendSharedFile(ARequest.PeerId, AShare.Folder, ARequest.Name, ARequest.TransferId);
+        FFileNode.SendSharedFile(ARequest.PeerId, AShare.Folder, ARequest.Name, ARequest.TransferId, AShare.Id);
       except
         on E: EInvalidOpException do
           LogConnection('share.send_rejected ' + ARequest.TransferId + ' ' + E.Message);
@@ -1560,6 +1683,13 @@ begin
   Result.DiscoveryConnected := FDiscoveryActual.Port <> 0;
   Result.RelayServerEnabled := FStartupRelayEnabled;
   Result.DirectoryServiceEnabled := Assigned(FPeerDirectory);
+end;
+
+{作用：通知在线连接本端正常退出。使用位置：Worker 结束业务循环后。
+ 实现方法：在拆除业务、路径和网络依赖前调用通讯栈。写入时间：2026-12-31 00:24。}
+procedure TP2PApplication.NotifyDisconnect;
+begin
+  FStack.NotifyDisconnect;
 end;
 
 {作用：记录本次运行的程序版本和 UDP 端口。使用位置：Netel 通讯线程启动和正常退出。
@@ -1844,6 +1974,7 @@ var
 begin
   Result := AText.StartsWith('{"jsonrpc":"2.0","method":"AccountPart",') or
     AText.StartsWith('{"jsonrpc":"2.0","method":"AccountFriend') or
+    AText.StartsWith('{"jsonrpc":"2.0","method":"AccountSettings') or
     AText.StartsWith('{"jsonrpc":"2.0","method":"AccountPair') or
     AText.StartsWith('{"jsonrpc":"2.0","method":"AccountDeviceRevoke') or
     AText.StartsWith('{"jsonrpc":"2.0","method":"AccountMessage",') or
@@ -1862,7 +1993,9 @@ begin
       APayload := FAccounts.HandleControl(APeer, AKey, AText, SendAccountFrame);
     if APayload = '' then
       Exit;
-    if APayload.StartsWith('{"jsonrpc":"2.0","method":"AccountFriend') then
+    if APayload.StartsWith('{"jsonrpc":"2.0","method":"AccountSettings') then
+      FAccounts.HandleSettings(APeer, AKey, APayload, SendAccountFrame)
+    else if APayload.StartsWith('{"jsonrpc":"2.0","method":"AccountFriend') then
       FAccounts.HandleFriend(APeer, AKey, APayload, SendAccountFrame)
     else if APayload.StartsWith('{"jsonrpc":"2.0","method":"AccountIntroduce",') then
       RegisterIntroduction(APeer, AKey, APayload)
@@ -2537,9 +2670,6 @@ begin
         if not ValidId(AEntry.PeerId) or (AEntry.Port < 1) or (AEntry.Port > High(Word)) then
           raise EConvertError.Create('远端返回了无效的 Peer GUID 或 UDP 端口');
         APeer.Id := StringToGUID(AEntry.PeerId);
-        if Length(AEntry.Name) > 120 then
-          raise EConvertError.Create('远端返回了过长的 Peer 名称');
-        APeer.Name := AEntry.Name;
         APeer.Wan.IP := AEntry.IP;
         APeer.Wan.Port := AEntry.Port;
         if IsEqualGUID(APeer.Id, TGUID.Empty) or not ValidPeerListEndpoint(APeer.Wan) then
@@ -2688,7 +2818,7 @@ begin
   for APeer in APeers do
     if (APeer.PublicKey <> '') and (APeer.Wan.IP = FDiscoveryBase.IP) and
       (APeer.Wan.Port >= FDiscoveryBase.Port) and
-      (Integer(APeer.Wan.Port) < Integer(FDiscoveryBase.Port) + DISCOVERY_PORT_COUNT) then
+      (APeer.Wan.Port <= FDiscoveryLastPort) then
     begin
       if APeer.Wan.Port = FDiscoveryBase.Port then
         Exit(GUIDToString(APeer.Id));
@@ -2838,34 +2968,76 @@ begin
   end;
 end;
 
-{作用：发布一组发现端口。使用位置：启动、上一组到期或重新查找。
- 实现方法：先单独尝试配置端口，再分批登记顺延端口，范围用尽后退避。
- 写入时间：2026-12-07 03:48。}
-procedure TP2PApplication.BeginDiscoveryBatch(ANow: UInt64);
+{作用：恢复上次验证成功的目录端口。使用位置：通讯所有者启动发现前。
+ 实现方法：按服务器 IPv4 和配置起点读本机状态，仅接受当前范围内的端口。
+ 写入时间：2026-12-30 23:11。}
+procedure TP2PApplication.LoadDiscoveryPort;
 var
-  ALastPort, ACount, AIndex: Integer;
+  APort: Integer;
+begin
+  FDiscoveryPortKey := Format('discovery:%s:%d', [FDiscoveryBase.IP, FDiscoveryBase.Port]);
+  try
+    APort := StrToIntDef(FStore.ReadState(FDiscoveryPortKey), 0);
+    if (APort >= FDiscoveryBase.Port) and (APort <= FDiscoveryLastPort) then
+      FDiscoverySavedPort := APort;
+  except
+    on AError: Exception do
+      LogConnection('wan.directory_cache_read_failed error=' + AError.Message);
+  end;
+end;
+
+{作用：记住已选目录端口。使用位置：通讯所有者完成目录能力与代次复核后。
+ 实现方法：只在端口变化时写入本机状态，写入异常不影响当前连接。
+ 写入时间：2026-12-30 23:11。}
+procedure TP2PApplication.SaveDiscoveryPort;
+begin
+  if FDiscoverySavedPort = FDiscoveryActual.Port then
+    Exit;
+  try
+    FStore.WriteState(FDiscoveryPortKey, IntToStr(FDiscoveryActual.Port));
+    FDiscoverySavedPort := FDiscoveryActual.Port;
+  except
+    on AError: Exception do
+      LogConnection('wan.directory_cache_write_failed error=' + AError.Message);
+  end;
+end;
+
+{作用：发布一组发现端口。使用位置：启动、上一组到期或重新查找。
+ 实现方法：优先单试上次成功端口，失败后从配置起点分批查找，范围用尽后退避。
+ 写入时间：2026-12-07 03:48。}
+procedure TP2PApplication.BeginDiscoveryBatch(ANow: UInt64; APreferredPort: Word);
+var
+  ACount, AIndex: Integer;
   AEndpoint: TPeerEndpoint;
 begin
   FDiscoveryProbedCount := 0;
   FDiscoveryCandidates := nil;
   FDiscoveryChecked := nil;
-  ALastPort := Min(High(Word), Integer(FDiscoveryBase.Port) + DISCOVERY_PORT_COUNT - 1);
   if FDiscoveryNextPort = FDiscoveryBase.Port then
     FPortTried := False;
-  if FDiscoveryNextPort > ALastPort then
+  if FDiscoveryNextPort > FDiscoveryLastPort then
   begin
     FDiscoveryNextPort := FDiscoveryBase.Port;
     FStableNode.SetDiscoveryCandidates(nil);
     FDiscoveryUntil := ANow + DISCOVERY_RETRY_INTERVAL_MS;
     LogConnection(Format('wan.directory_not_ready endpoint=%s:%d checked_through=%d retry_ms=%d',
-      [FDiscoveryBase.IP, FDiscoveryBase.Port, ALastPort, DISCOVERY_RETRY_INTERVAL_MS]));
+      [FDiscoveryBase.IP, FDiscoveryBase.Port, FDiscoveryLastPort, DISCOVERY_RETRY_INTERVAL_MS]));
     Exit;
   end;
   ACount := 1;
-  if FDiscoveryNextPort <> FDiscoveryBase.Port then
-    ACount := Min(DISCOVERY_BATCH_SIZE, ALastPort - FDiscoveryNextPort + 1);
-  FDiscoveryFirstPort := FDiscoveryNextPort;
-  Inc(FDiscoveryNextPort, ACount);
+  if APreferredPort > FDiscoveryBase.Port then
+  begin
+    FDiscoveryFirstPort := APreferredPort;
+    LogConnection(Format('wan.directory_cached_port endpoint=%s:%d configured_port=%d',
+      [FDiscoveryBase.IP, APreferredPort, FDiscoveryBase.Port]));
+  end
+  else
+  begin
+    if FDiscoveryNextPort <> FDiscoveryBase.Port then
+      ACount := Min(DISCOVERY_BATCH_SIZE, FDiscoveryLastPort - FDiscoveryNextPort + 1);
+    FDiscoveryFirstPort := FDiscoveryNextPort;
+    Inc(FDiscoveryNextPort, ACount);
+  end;
   SetLength(FDiscoveryChecked, ACount);
   SetLength(FDiscoveryCandidates, ACount);
   AEndpoint.IP := FDiscoveryBase.IP;
@@ -2878,7 +3050,7 @@ begin
   FDiscoveryNextProbeAt := ANow;
   FDiscoveryUntil := ANow + DISCOVERY_BATCH_TIMEOUT_MS;
   LogConnection(Format('wan.directory_batch ip=%s first_port=%d last_port=%d spacing_ms=%d wait_ms=%d',
-    [FDiscoveryBase.IP, FDiscoveryFirstPort, FDiscoveryNextPort - 1,
+    [FDiscoveryBase.IP, FDiscoveryFirstPort, FDiscoveryFirstPort + ACount - 1,
      DISCOVERY_PROBE_SPACING_MS, DISCOVERY_BATCH_TIMEOUT_MS]));
 end;
 
@@ -3114,7 +3286,7 @@ begin
     FStartupPeers := FStore.ReadPeers;
     FStartupPeerIndex := 0;
     FDiscoveryNextPort := FDiscoveryBase.Port;
-    BeginDiscoveryBatch(ANow);
+    BeginDiscoveryBatch(ANow, FPortTarget.Port);
   end;
   if (FDiscoveryProbedCount < Length(FDiscoveryCandidates)) and (ANow >= FDiscoveryNextProbeAt) then
   begin
@@ -3142,6 +3314,7 @@ begin
         FDiscoveryTrustedPeer := FDiscoveryPeer;
       FStack.SetRelayEndpoint(FDiscoveryActual);
       FStableNode.SetDiscoveryCandidates(TArray<TPeerEndpoint>.Create(FDiscoveryActual));
+      SaveDiscoveryPort;
       LogConnection(Format('wan.directory_selected endpoint=%s:%d configured_port=%d peer=%s',
         [FDiscoveryActual.IP, FDiscoveryActual.Port, FDiscoveryBase.Port, FDiscoveryPeer]));
       Exit;
@@ -3552,7 +3725,7 @@ begin
   if Assigned(FUpdates) then
     FUpdates.Pump;
   if Assigned(FBlogServices) then
-    FBlogServices.Pump(FBlog, CanReadFriendBlog);
+    FBlogServices.Pump(FBlog);
   if Assigned(FBlogClient) then
     FBlogClient.Pump;
   FStack.DiscoverPaths;
@@ -4235,7 +4408,7 @@ begin
   if not ObservedScope(AStatus.ObservedEndpoint, AScope) then
     Exit;
 
-  if FStore.SaveObservedPeerEndpoint(AId, AStatus.ObservedEndpoint, AScope, AStatus.PeerName) then
+  if FStore.SaveObservedPeerEndpoint(AId, AStatus.ObservedEndpoint, AScope) then
     if AScope = pesWan then
       RefreshPeerList;
 end;
@@ -4289,13 +4462,13 @@ end;
 {作用：保存 LAN 策略发现的 Peer 端点。使用位置：LAN 广播回执通过匹配后。
  实现方法：沿用本地存储和查找进度，连接验证由 LAN 策略提交。
  写入时间：2026-12-18 23:38。}
-procedure TP2PApplication.ObserveLanCandidate(const APeerId: TGUID; const AName: string;
+procedure TP2PApplication.ObserveLanCandidate(const APeerId: TGUID;
   const AEndpoint: TPeerEndpoint);
 begin
   if not FSessions.IsOnline(GUIDToString(APeerId)) then
     LogConnection(Format('lan.candidate peer=%s endpoint=%s:%d',
       [GUIDToString(APeerId), AEndpoint.IP, AEndpoint.Port]));
-  FStore.SavePeerEndpoint(APeerId, AName, AEndpoint, pesLan, False);
+  FStore.SaveObservedPeerEndpoint(APeerId, AEndpoint, pesLan);
   TrackPeerProbe(APeerId, pesLan);
 end;
 {作用：计算通讯线程等待时间。
@@ -4368,6 +4541,7 @@ begin
   FPeerListRpc.Free;
   FBlogServices.Free;
   FBlog.Free;
+  FAccessRequests.Free;
   FSharedRequests.Free;
   FLanDirectory.Free;
   FPeerDirectory.Free;
@@ -4379,6 +4553,7 @@ begin
   end;
   if FFileNode <> nil then
   begin
+    FFileNode.GroupFileReady := nil;
     FFileNode.AllowSend := nil;
     FFileNode.ReadyToSend := nil;
     FFileNode.OnInviteTrace := nil;
@@ -4437,11 +4612,12 @@ begin
   FAccounts.Free;
   FIdentity.Free;
   FLocalSettings.Free;
-  FStoreRef := nil;
   FAnomalies.Free;
   FFiles := nil;
   FChat := nil;
   FSessions := nil;
+  // 文件队列先归还索引引用，最后由通讯线程释放本机数据模块。
+  FStoreRef := nil;
   FNetwork := nil;
   FLocalPeer := nil;
   FPeers.Free;

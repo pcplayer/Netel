@@ -5,7 +5,7 @@ interface
 uses
   System.Classes, System.SysUtils, System.Actions, Vcl.Forms, Vcl.Controls, Vcl.StdCtrls, Vcl.ExtCtrls, Vcl.ActnList,
   Daisy.VCL.Button, Daisy.VCL.Select, Daisy.VCL.Table, P2P.Blog.Intf, P2P.BlogPin,
-  P2P.BlogReaderFrame, P2P.Comm.Intf, P2P.CommWorker, P2P.Connection.Intf;
+  P2P.BlogReaderFrame, P2P.Comm.Intf, P2P.CommWorker, P2P.Chat.Intf;
 
 type
   TBlogRemoteFrame = class(TFrame, IBlogPage)

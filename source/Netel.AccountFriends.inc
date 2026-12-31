@@ -10,16 +10,13 @@
 {作用：取当前归属。使用位置：好友和投递入口。实现方法：只读设备从表。写入时间：2026-12-29 00:56。}
 function TNetelAccounts.PeerAccount(const APeer: string): string;
 begin
-  Result := VarToStr(FConnection.ExecSQLScalar('select ACCOUNT_ID from NETEL_ACCOUNT_DEVICE where PEER_ID=?',
-    [APeer]));
+  Result := FLocal.DeviceAccount(APeer);
 end;
 
 {作用：读取单方关系版本。使用位置：关系合并。实现方法：删除时返回负版本，缺失返回零。写入时间：2026-12-29 00:56。}
 function TNetelAccounts.Edge(const AOwner, AOther: string): Int64;
 begin
-  Result := StrToInt64Def(VarToStr(FConnection.ExecSQLScalar(
-    'select case when IS_DELETED or IS_BLOCKED then -REVISION else REVISION end from NETEL_FRIEND_EDGE ' +
-    'where OWNER_ID=? and OTHER_ID=?', [AOwner, AOther])), 0);
+  Result := FLocal.FriendRevision(AOwner, AOther);
 end;
 
 {作用：标记有效关系期。使用位置：投递及介绍。实现方法：双方版本按账号顺序组合，撤销即失效。写入时间：2026-12-29 00:56。}
@@ -63,8 +60,7 @@ end;
 function TNetelAccounts.PeerFriend(const APeer, AKey: string): Boolean;
 begin
   Result := (AKey <> '') and (APeer <> GUIDToString(FPeer.Id)) and
-    (FConnection.ExecSQLScalar('select count(*) from P2P_PEER where PEER_ID=? and PUBLIC_KEY=? ' +
-      'and IS_FRIEND=true', [APeer, AKey]) = 1);
+    (FLocal.FriendPeerCount(APeer, AKey) = 1);
 end;
 
 {作用：应用单方签名关系。使用位置：本机操作和接收同步。
@@ -100,14 +96,11 @@ begin
     ACurrent := Abs(Edge(AOwner, AOther));
     if ARevision <= ACurrent then
     begin
-      if (ARevision = ACurrent) and (VarToStr(FConnection.ExecSQLScalar(
-        'select WIRE from NETEL_FRIEND_EDGE where OWNER_ID=? and OTHER_ID=?', [AOwner, AOther])) <> AWire) then
+      if (ARevision = ACurrent) and (FLocal.FriendWire(AOwner, AOther) <> AWire) then
         raise EConvertError.Create('同版本好友状态冲突');
       Exit;
     end;
-    FConnection.ExecSQL('update or insert into NETEL_FRIEND_EDGE ' +
-      '(OWNER_ID,OTHER_ID,REVISION,IS_DELETED,IS_BLOCKED,WIRE) values (?,?,?,?,?,?) matching (OWNER_ID,OTHER_ID)',
-      [AOwner, AOther, ARevision, AState <> 'active', AState = 'blocked', AWire]);
+    FLocal.WriteFriendEdge(AOwner, AOther, ARevision, AState <> 'active', AState = 'blocked', AWire);
     FPresented.Clear;
     FIntroduced.Clear;
     Inc(FChatVersion);
@@ -172,11 +165,9 @@ begin
   for APass := 0 to Ord(AOwnDevice) do
   begin
     if APass = 0 then
-      AWire := VarToStr(FConnection.ExecSQLScalar('select WIRE from NETEL_FRIEND_EDGE ' +
-        'where OWNER_ID=? and OTHER_ID=?', [FRoster.AccountId, AOther]))
+      AWire := FLocal.FriendWire(FRoster.AccountId, AOther)
     else
-      AWire := VarToStr(FConnection.ExecSQLScalar('select WIRE from NETEL_FRIEND_EDGE ' +
-        'where OWNER_ID=? and OTHER_ID=?', [AOther, FRoster.AccountId]));
+      AWire := FLocal.FriendWire(AOther, FRoster.AccountId);
     if AWire <> '' then
       ASend(APeer, AKey, FRIEND_CHANGE + '{"wire":"' + AWire + '"}}');
   end;
@@ -186,7 +177,6 @@ end;
  实现方法：先发一次性挑战，双端均为已确认好友才交换签名资料。写入时间：2026-12-29 00:57。}
 procedure TNetelAccounts.PumpFriends(ANow: UInt64; const ASend: TAccountTransport);
 var
-  AQuery: TFDQuery;
   APeer, AKey, AOther, ANonce: string;
   AId: TGUID;
   AContact: TAccountContact;
@@ -197,32 +187,24 @@ begin
   FNextFriends := ANow + 10000;
   if IsManager then
   begin
-    AQuery := TFDQuery.Create(nil);
-    try
-      AQuery.Connection := FConnection;
-      AQuery.SQL.Text := 'select PEER_ID,PUBLIC_KEY from P2P_PEER where IS_FRIEND=true and PUBLIC_KEY is not null';
-      AQuery.Open;
-      while not AQuery.Eof do
+    for var AStoredRow in FLocal.TrustedFriends do
+    begin
+      APeer := AStoredRow.Peer;
+      AKey := AStoredRow.Key;
+
+      AOther := PeerAccount(APeer);
+      if (AOther = FRoster.AccountId) or (AKey = '') or not ASend(APeer, AKey, '') then
+        Continue;
+      if (AOther <> '') and ((Edge(FRoster.AccountId, AOther) < 0) or
+        (Edge(AOther, FRoster.AccountId) < 0) or Linked(AOther)) then
+        Continue;
+      if not FChallenges.TryGetValue(APeer, ANonce) then
       begin
-        APeer := AQuery.Fields[0].AsString;
-        AKey := AQuery.Fields[1].AsString;
-        AQuery.Next;
-        AOther := PeerAccount(APeer);
-        if (AOther = FRoster.AccountId) or (AKey = '') or not ASend(APeer, AKey, '') then
-          Continue;
-        if (AOther <> '') and ((Edge(FRoster.AccountId, AOther) < 0) or
-          (Edge(AOther, FRoster.AccountId) < 0) or Linked(AOther)) then
-          Continue;
-        if not FChallenges.TryGetValue(APeer, ANonce) then
-        begin
-          CreateGUID(AId);
-          ANonce := GUIDToString(AId);
-          FChallenges.Add(APeer, ANonce);
-        end;
-        ASend(APeer, AKey, FRIEND_HELLO + '{"nonce":"' + ANonce + '"}}');
+        CreateGUID(AId);
+        ANonce := GUIDToString(AId);
+        FChallenges.Add(APeer, ANonce);
       end;
-    finally
-      AQuery.Free;
+      ASend(APeer, AKey, FRIEND_HELLO + '{"nonce":"' + ANonce + '"}}');
     end;
   end;
   for AContact in Contacts(True) do
@@ -291,8 +273,7 @@ begin
         if (IssueIntroduction(ADevice.PeerId, APeer, ARoster) <> '') and
           FIssued.TryGetValue(ADevice.PeerId + APeer, ATicket) then
         begin
-          AHash := VarToStr(FConnection.ExecSQLScalar('select TICKET_HASH from NETEL_HANDOFF ' +
-            'where LOCAL_PEER=? and REMOTE_PEER=? and OTHER_PEER=?', [ALocal, ADevice.PeerId, APeer]));
+          AHash := FLocal.HandoffHash(ALocal, ADevice.PeerId, APeer);
           if AHash = THashSHA2.GetHashString(ATicket.Value) then
             Inc(ACount);
         end;
@@ -333,8 +314,7 @@ begin
           not FIssued.TryGetValue(APeer + ATarget, ATicket) or (THashSHA2.GetHashString(ATicket.Value) <> AHash) or
           not Linked(PeerAccount(ATarget)) then
           Exit;
-        FConnection.ExecSQL('update or insert into NETEL_HANDOFF (LOCAL_PEER,REMOTE_PEER,OTHER_PEER,TICKET_HASH) ' +
-          'values (?,?,?,?) matching (LOCAL_PEER,REMOTE_PEER,OTHER_PEER)', [ALocal, APeer, ATarget, AHash]);
+        FLocal.WriteHandoff(ALocal, APeer, ATarget, AHash);
       finally
         ABody.Free;
       end;

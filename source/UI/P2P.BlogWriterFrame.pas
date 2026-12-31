@@ -5,10 +5,15 @@ interface
 uses
   System.Classes, System.Actions, Vcl.Forms, Vcl.Controls, Vcl.StdCtrls, Vcl.ExtCtrls, Vcl.ActnList,
   Vcl.Dialogs, Daisy.VCL.Button, Daisy.VCL.Table, Daisy.VCL.Select, Daisy.VCL.TextInput,
-  System.SysUtils, P2P.Blog.Intf, P2P.BlogPin, P2P.BlogReaderFrame, P2P.Comm.Intf, P2P.CommWorker;
+  System.SysUtils, Netel.GrantScope, Daisy.VCL.CheckBox, Netel.GroupChecklist, P2P.Blog.Intf, P2P.BlogPin, P2P.BlogReaderFrame, P2P.Comm.Intf, P2P.CommWorker;
 
 type
   TBlogWriterFrame = class(TFrame, IBlogPage)
+    PublishCheck: TDaisyCheckBox;
+    PrivateNote: TLabel;
+    GroupPanel: TPanel;
+    GroupHint: TLabel;
+    GroupRows: TDaisyTable;
     CategoryPanel: TPanel;
     CategoriesLabel: TLabel;
     CategoryNameLabel: TLabel;
@@ -16,8 +21,7 @@ type
     NewCategoryButton: TDaisyButton;
     RefreshLocalButton: TDaisyButton;
     CategoryName: TDaisyTextInput;
-    VisibilityLabel: TLabel;
-    CategoryVisibility: TDaisySelect;
+    CategoryVisibility: TNetelGrantScope;
     SaveCategoryButton: TDaisyButton;
     DeleteCategoryButton: TDaisyButton;
     AuthorSidebar: TPanel;
@@ -51,6 +55,8 @@ type
     ImageDialog: TOpenDialog;
 
     procedure SelectLocalArticle(ASender: TObject; ARow: Integer);
+    procedure VisibilityChanged(ASender: TObject);
+    procedure PublishChanged(ASender: TObject);
     procedure ChooseCategory(ASender: TObject);
     procedure EditChanged(ASender: TObject);
     procedure RefreshLocal(ASender: TObject);
@@ -66,12 +72,14 @@ type
     procedure UpdateActions(ASender: TObject);
   private
     FOutputPin: IBlogPagePin;
+    FGroups: TGroupChecklist;
     FLocal: TBlogLocalView;
     FDraftImages: TArray<TBlogImage>;
     FEditingId, FCategoryId: string;
     FLocalBusy, FLoading, FDirty, FLoaded: Boolean;
     FPreview: TBlogReaderFrame;
     procedure SetPreview(AVisible: Boolean);
+    procedure DisplayVisibility(AValue: TBlogVisibility);
     function SelectedArticleId: string;
     function SelectedArticleCategory: string;
     function CanReplaceDraft: Boolean;
@@ -81,6 +89,7 @@ type
     procedure Receive(const AData: ICommData);
   protected
     procedure Loaded; override;
+    procedure Resize; override;
   public
     procedure EnterPage(AWorker: TCommWorker);
     procedure LeavePage;
@@ -153,7 +162,28 @@ begin
   begin
     AUpdate.Category.Id := FCategoryId;
     AUpdate.Category.Name := CategoryName.Text;
-    AUpdate.Category.Visibility := TBlogVisibility(CategoryVisibility.ItemIndex);
+    if FCategoryId = BLOG_PRIVATE_ID then
+      Exit;
+    if not PublishCheck.Checked then
+      AUpdate.Category.Visibility := bvPrivate
+    else
+      case CategoryVisibility.Value of
+        grPublic: AUpdate.Category.Visibility := bvEveryone;
+        grFriends: AUpdate.Category.Visibility := bvAuthenticatedFriends;
+        grGroups: AUpdate.Category.Visibility := bvAccessGroups;
+      else
+        StatusLine.Caption := '请选择对外发布的范围';
+        Exit;
+      end;
+    if AUpdate.Category.Visibility = bvAccessGroups then
+    begin
+      AUpdate.Category.GroupIds := FGroups.CheckedIds;
+      if Length(AUpdate.Category.GroupIds) = 0 then
+      begin
+        StatusLine.Caption := '请至少勾选一个好友分组，再保存分类。';
+        Exit;
+      end;
+    end;
   end;
   if AKind = blSaveArticle then
   begin
@@ -220,10 +250,86 @@ end;
  实现方法：清空名称及分类标识，默认选为私密。写入时间：2026-12-01 16:34。}
 procedure TBlogWriterFrame.NewCategory(ASender: TObject);
 begin
+  FGroups.Select(nil);
   FCategoryId := '';
   CategoryList.ItemIndex := -1;
   CategoryName.Clear;
-  CategoryVisibility.ItemIndex := Ord(bvPrivate);
+  DisplayVisibility(bvPrivate);
+end;
+
+{作用：适配分类授权区。使用位置：写作页尺寸变化。
+ 实现方法：宽窗口并排显示，窄窗口把名单放在可见性下方。写入时间：2026-12-30 00:57。}
+procedure TBlogWriterFrame.Resize;
+begin
+  inherited;
+  if Assigned(GroupPanel) and not (csLoading in ComponentState) then
+    VisibilityChanged(nil);
+end;
+
+{作用：显示分类授权区。使用位置：切换可见性、刷新候选及调整宽度。
+ 实现方法：按当前范围展开分组表，不改变其他范围的草稿。写入时间：2026-12-30 00:57。}
+procedure TBlogWriterFrame.VisibilityChanged(ASender: TObject);
+var
+  AHeight: Integer;
+begin
+  if not Assigned(GroupPanel) then
+    Exit;
+  if ASender = CategoryVisibility then
+    PublishCheck.Checked := True;
+  GroupPanel.Visible := CategoryVisibility.Value = grGroups;
+  AHeight := ScaleValue(116);
+  if GroupPanel.Visible then
+  begin
+    if GroupRows.Rows.Count = 0 then
+      GroupHint.Caption := '请先在主控「联系人 → 好友分组」创建分组'
+    else
+      GroupHint.Caption := '勾选后保存分类，任一组均可阅读';
+    if ClientWidth >= ScaleValue(744) then
+      GroupPanel.SetBounds(ScaleValue(464), ScaleValue(6), ClientWidth - ScaleValue(474), ScaleValue(104))
+    else
+    begin
+      GroupPanel.SetBounds(ScaleValue(10), AHeight, ClientWidth - ScaleValue(20), ScaleValue(104));
+      Inc(AHeight, ScaleValue(110));
+    end;
+  end;
+  CategoryPanel.Height := AHeight;
+end;
+
+{作用：切换发布状态。使用位置：普通分类对外发布复选框。
+ 实现方法：取消发布清空范围，勾选本身不授予访问权限。写入时间：2026-12-30 01:33。}
+procedure TBlogWriterFrame.PublishChanged(ASender: TObject);
+begin
+  if not PublishCheck.Checked then
+    CategoryVisibility.Value := grUnset;
+  VisibilityChanged(nil);
+  if PublishCheck.Checked and (CategoryVisibility.Value = grUnset) then
+    StatusLine.Caption := '请选择对外发布的范围'
+  else
+    StatusLine.Caption := '';
+end;
+
+{作用：回显分类发布状态。使用位置：切换分类和新建。
+ 实现方法：按数据库范围设置单选项，固定私密分类不提供授权操作。写入时间：2026-12-30 01:33。}
+procedure TBlogWriterFrame.DisplayVisibility(AValue: TBlogVisibility);
+var
+  APrivate: Boolean;
+begin
+  APrivate := FCategoryId = BLOG_PRIVATE_ID;
+  CategoryName.ReadOnly := APrivate;
+  PrivateNote.Visible := APrivate;
+  PublishCheck.Visible := not APrivate;
+  CategoryVisibility.Visible := not APrivate;
+  if APrivate then
+    AValue := bvPrivate;
+  case AValue of
+    bvEveryone: CategoryVisibility.Value := grPublic;
+    bvAuthenticatedFriends: CategoryVisibility.Value := grFriends;
+    bvAccessGroups: CategoryVisibility.Value := grGroups;
+  else
+    CategoryVisibility.Value := grUnset;
+  end;
+  PublishCheck.Checked := AValue <> bvPrivate;
+  VisibilityChanged(nil);
 end;
 
 {作用：读取选中的分类属性。使用位置：分类下拉框。
@@ -236,8 +342,9 @@ begin
     Exit;
   ACategory := FLocal.Categories[CategoryList.ItemIndex];
   FCategoryId := ACategory.Id;
+  FGroups.Select(ACategory.GroupIds);
   CategoryName.Text := ACategory.Name;
-  CategoryVisibility.ItemIndex := Ord(ACategory.Visibility);
+  DisplayVisibility(ACategory.Visibility);
 end;
 
 {作用：标记正文有未保存更改。使用位置：编辑器、标题和分类控件。
@@ -403,11 +510,10 @@ begin
     else if (AAction = OpenLocalAction) or (AAction = DeleteArticleAction) then
       AEnabled := SelectedArticleId <> ''
     else if AAction = DeleteCategoryAction then
-      AEnabled := FCategoryId <> ''
+      AEnabled := (FCategoryId <> '') and (FCategoryId <> BLOG_PRIVATE_ID)
     else if AAction = SaveCategoryAction then
-      AEnabled := (Trim(CategoryName.Text) <> '') and
-        (CategoryVisibility.ItemIndex >= Ord(Low(TBlogVisibility))) and
-        (CategoryVisibility.ItemIndex <= Ord(High(TBlogVisibility)))
+      AEnabled := (FCategoryId <> BLOG_PRIVATE_ID) and (Trim(CategoryName.Text) <> '') and
+        (not PublishCheck.Checked or (CategoryVisibility.Value <> grUnset))
     else if AAction = SaveArticleAction then
       AEnabled := (SelectedArticleCategory <> '') and (Trim(ArticleTitle.Text) <> '');
   AAction.Enabled := AEnabled;
@@ -418,6 +524,7 @@ end;
 procedure TBlogWriterFrame.Receive(const AData: ICommData);
 var
   AUpdate: TBlogPinData;
+  ASelected: TArray<string>;
 begin
   AUpdate := AData as TBlogPinData;
   FLocalBusy := False;
@@ -428,6 +535,15 @@ begin
   StatusLine.Caption := AUpdate.ErrorText;
   if AUpdate.ErrorText <> '' then
     Exit;
+  if AUpdate.Kind in [blRefresh, blPickGroups] then
+  begin
+    ASelected := FGroups.CheckedIds;
+    FGroups.Load(GroupRows, AUpdate.Groups);
+    FGroups.Select(ASelected);
+    VisibilityChanged(nil);
+    if AUpdate.Kind = blPickGroups then
+      Exit;
+  end;
   FLoaded := True;
   if AUpdate.Kind = blSaveCategory then
     FCategoryId := AUpdate.Category.Id
@@ -451,8 +567,10 @@ begin
   if not Assigned(FOutputPin) then
     FOutputPin := ConnectBlogPin(AWorker, Receive);
   if not FLoaded then
-    RefreshLocal(Self);
-  if Editor.CanFocus then
+    RefreshLocal(Self)
+  else
+    RequestLocal(blPickGroups);
+  if Editor.Showing and Editor.CanFocus then
     Editor.SetFocus;
 end;
 
@@ -503,7 +621,11 @@ procedure TBlogWriterFrame.Loaded;
 begin
   inherited;
   if not (csDesigning in ComponentState) then
+  begin
     LocalArticles.Rows.Clear;
+    GroupRows.Rows.Clear;
+    CategoryVisibility.OnChange := VisibilityChanged;
+  end;
 end;
 
 initialization

@@ -9,9 +9,9 @@ uses
 type
   TNetelContactList = class(TFrame, ICommReceiver)
     Toolbar: TPanel;
-    AddButton, RequestsButton, IdentityButton: TDaisyButton;
+    AddButton, RequestsButton, GroupsButton, IdentityButton: TDaisyButton;
     ContactActions: TActionList;
-    AddAction, RequestsAction, IdentityAction: TAction;
+    AddAction, RequestsAction, GroupsAction, IdentityAction: TAction;
     Rows: TNetelSidebarRows;
     FriendMenu: TPopupMenu;
     AddPeerItem, ImportKeyItem: TMenuItem;
@@ -29,7 +29,7 @@ type
     procedure SelectItem(AIndex: Integer);
   public
     OutputPin: ICommReceiver;
-    OnOpenPrivate, OnAddFriend, OnShowRequests, OnShowIdentity: TNotifyEvent;
+    OnOpenPrivate, OnAddFriend, OnShowRequests, OnShowGroups, OnShowIdentity: TNotifyEvent;
     property MenuPeerId: string read FMenuPeerId;
     procedure SetPendingRequests(ACount: Integer);
     procedure BindFriendActions(AMessage, AVoice, ASendFile,
@@ -96,7 +96,7 @@ begin
     RequestsAction.Caption := '新的好友';
 end;
 
-{作用：选中联系人菜单并执行动作。使用位置：三个联系人菜单 Action。
+{作用：选中联系人菜单并执行动作。使用位置：四个联系人菜单 Action。
  实现方法：先更新按钮颜色，再调用主窗体接入的对应入口。写入时间：2026-12-06 21:08。}
 procedure TNetelContactList.Choose(ASender: TObject);
 var
@@ -109,7 +109,8 @@ begin
   case AAction.Tag of
     0: AHandler := OnAddFriend;
     1: AHandler := OnShowRequests;
-    2: AHandler := OnShowIdentity;
+    2: AHandler := OnShowGroups;
+    3: AHandler := OnShowIdentity;
   end;
   if Assigned(AHandler) then
     AHandler(Self);
@@ -119,7 +120,7 @@ end;
  实现方法：用公共过程标记同组按钮，传入 -1 清除选中。写入时间：2026-12-06 21:08。}
 procedure TNetelContactList.SelectItem(AIndex: Integer);
 begin
-  SelectMenuButton([AddButton, RequestsButton, IdentityButton], AIndex);
+  SelectMenuButton([AddButton, RequestsButton, GroupsButton, IdentityButton], AIndex);
 end;
 
 {作用：打开好友申请页。使用位置：联系人详情和申请提交成功后。
@@ -130,7 +131,7 @@ begin
 end;
 
 {作用：清除联系人菜单选中。使用位置：显示普通联系人详情前。
- 实现方法：在 Frame 内清除三个按钮的选中颜色。写入时间：2026-12-06 21:15。}
+ 实现方法：在 Frame 内清除四个按钮的选中颜色。写入时间：2026-12-06 21:15。}
 procedure TNetelContactList.ClearMenuSelection;
 begin
   SelectItem(-1);

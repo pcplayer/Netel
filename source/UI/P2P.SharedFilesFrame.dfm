@@ -34,7 +34,7 @@
           end
           item
             Caption = #33539#22260
-            Width = 82
+            Width = 96
           end>
         Rows = <>
         OnRowClick = PickShare
@@ -113,44 +113,30 @@
         AutoSize = False
         Caption = #20849#20139#33539#22260
       end
-      object ShareScope: TDaisySelect
-        Left = 352
-        Top = 96
-        Width = 132
-        Height = 28
-        Placeholder = #35831#36873#25321#33539#22260
-        Items.Strings = (
-          #20844#24320
-          #25152#26377#22909#21451
-          #25351#23450#30340#22909#21451)
-        OnChange = ChangeScope
-        TabOrder = 6
-      end
-      object SelectFriendsButton: TDaisyButton
-        Left = 492
-        Top = 96
-        Width = 116
+      inline ShareScope: TNetelGrantScope
+        Left = 264
+        Top = 122
+        Width = 248
         Height = 30
-        Action = SelectFriendsAction
-        Caption = ''
-        ShowHint = True
-        TabOrder = 10
+        TabOrder = 6
       end
       object AclLabel: TLabel
         Left = 264
-        Top = 136
+        Top = 154
         Width = 506
-        Height = 21
+        Height = 38
+        WordWrap = True
+        Anchors = [akLeft, akTop, akRight]
         AutoSize = False
         Caption = #20801#35768#26597#30475#19982#19979#36733#30340#22909#21451
       end
-      object Peers: TDaisyTable
+      object GroupRows: TDaisyTable
         Left = 264
-        Top = 160
+        Top = 193
         Width = 506
-        Height = 231
+        Height = 198
         Anchors = [akLeft, akTop, akRight, akBottom]
-        TabOrder = 7
+        Visible = False
         AutoHeight = False
         Bordered = True
         CornerRadius = 0
@@ -161,16 +147,11 @@
         ShowHeader = False
         Columns = <
           item
-            Caption = #20801#35768#35775#38382
             Width = 48
             Kind = ckCheckbox
           end
           item
-            Caption = #80#101#101#114#32#21517#31216
-            Width = 144
-          end
-          item
-            Caption = #80#101#101#114#32#73#68
+            Width = 0
           end>
         Rows = <>
       end
@@ -342,11 +323,6 @@
   object Commands: TActionList
     Left = 736
     Top = 470
-    object SelectFriendsAction: TAction
-      Caption = #36873#25321#25480#26435#22909#21451
-      Hint = #20999#25442#21040#25351#23450#22909#21451#65292#21246#36873#21487#35775#38382#30340#20154#21518#20445#23384#20849#20139
-      OnExecute = SelectFriends
-    end
     object NewShareAction: TAction
       Caption = #26032#24314#20849#20139
       OnExecute = NewShare

@@ -81,7 +81,7 @@ type
     property Started: Boolean read FStarted;
     property AwaitingResume: Boolean read GetAwaitingResume;
     property Declined: Boolean read FDeclined;
-    procedure FilePeerChanged(const APeer: TContact);
+    procedure FilePeerChanged(const APeer: TConnectionPeer);
     procedure FileSessionOpenFailed(const APeerId, ATransferId: string;
       AReason: TFileSessionOpenFailure);
     function OpenFileSession(const APeerId, ATransferId: string): Boolean;
@@ -422,7 +422,7 @@ end;
 
 { Purpose: Invalidate volatile progress. Usage: The session manager ends a peer epoch.
   Method: Reset the sender handshake so the next connection obtains the durable offset. }
-procedure TFileTransferService.FilePeerChanged(const APeer: TContact);
+procedure TFileTransferService.FilePeerChanged(const APeer: TConnectionPeer);
 begin
   if (APeer.Id <> FPeerId) or APeer.Online then
     Exit;

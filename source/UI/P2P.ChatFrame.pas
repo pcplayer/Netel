@@ -8,7 +8,7 @@ uses
   Vcl.Forms, Vcl.StdCtrls, Vcl.ExtCtrls, Vcl.Graphics, Vcl.Dialogs,
   P2P.Comm.Intf, P2P.CommData, P2P.Protocol, Daisy.VCL.Button,
   P2P.GroupSecurity, Daisy.VCL.Toast, Daisy.VCL.TextArea,
-  Daisy.Tables, Daisy.VCL.Table, P2P.Connection.Intf,
+  Daisy.Tables, Daisy.VCL.Table, P2P.Chat.Intf,
   Daisy.VCL.TextInput, Daisy.VCL.Chat, Daisy.Theme, P2P.Settings, Netel.Voice.Intf, Netel.Voice.Message;
 
 type

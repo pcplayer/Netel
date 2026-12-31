@@ -3,11 +3,11 @@
 interface
 
 uses
-  Daisy.Tables, Daisy.VCL.Select, Daisy.VCL.Table,
+  Netel.Accounts, Netel.GrantScope, Netel.GroupChecklist, Daisy.Tables, Daisy.VCL.Select, Daisy.VCL.Table,
   Daisy.VCL.TextInput,
   System.Classes, Vcl.Forms, Vcl.StdCtrls, Vcl.ExtCtrls, Vcl.ComCtrls,
   Vcl.ActnList, Vcl.Dialogs, Daisy.VCL.Button, P2P.Comm.Intf, P2P.CommData, P2P.Application,
-  P2P.SharedFiles.Intf, P2P.FirebirdStore, P2P.Connection.Intf;
+  P2P.SharedFiles.Intf, P2P.Chat.Intf;
 
 type
   TSharePinKind = (shRead, shSave, shDelete, shRemote);
@@ -18,7 +18,7 @@ type
     Query: TShareQuery;
     BrowseGeneration: UInt64;
     Shares: TLocalShares;
-    Known: TArray<TStoredPeer>;
+    Groups: TArray<TAccessGroup>;
     Contacts: TArray<TContact>;
     Entries: TSharedEntries;
     ErrorText: string;
@@ -27,15 +27,15 @@ type
   TSharedFilesFrame = class(TFrame, ICommReceiver)
     Pages: TPageControl;
     ManagePage, BrowsePage: TTabSheet;
-    LocalList, RemoteList, Peers: TDaisyTable;
+    LocalList, RemoteList, GroupRows: TDaisyTable;
     FolderName, FolderPath: TDaisyTextInput;
-    RemotePeer, ShareScope: TDaisySelect;
+    RemotePeer: TDaisySelect;
+    ShareScope: TNetelGrantScope;
     LocalStatus, RemoteStatus: TLabel;
     NameLabel, PathLabel, ScopeLabel, AclLabel, PeerLabel: TLabel;
     NewButton, ChooseButton, SaveButton, DeleteButton, RefreshButton: TDaisyButton;
     BrowseButton, OpenButton, BackButton, PreviousButton, NextButton, DownloadButton: TDaisyButton;
-    RefreshPeersButton, SelectFriendsButton: TDaisyButton;
-    SelectFriendsAction: TAction;
+    RefreshPeersButton: TDaisyButton;
     Commands: TActionList;
     NewShareAction, ChooseFolderAction, SaveShareAction, DeleteShareAction: TAction;
     RefreshAction, BrowseAction, OpenShareAction, BackAction: TAction;
@@ -48,7 +48,6 @@ type
     procedure RefreshLocal(ASender: TObject);
     procedure PickShare(ASender: TObject; ARow: Integer);
     procedure ChangePeer(ASender: TObject);
-    procedure SelectFriends(ASender: TObject);
     procedure ChangeScope(ASender: TObject);
     procedure SelectEntry(ASender: TObject; ARow: Integer);
     procedure BrowsePeer(ASender: TObject);
@@ -58,8 +57,8 @@ type
     procedure NextPage(ASender: TObject);
     procedure Download(ASender: TObject);
   private
+    FGroups: TGroupChecklist;
     FShares: TLocalShares;
-    FKnown: TArray<TStoredPeer>;
     FOnlineIds: TArray<string>;
     FEntries: TSharedEntries;
     FShareId, FShareName, FBrowsedPeer, FRequestedPeer: string;
@@ -91,11 +90,6 @@ uses
 
 {$R *.dfm}
 
-const
-  ACL_PEER_ID_COLUMN = 2;
-  ScopeNames: array[TShareScope] of string =
-    ('旧授权', '公开', '好友', '指定的好友', '未知');
-
 {作用：初始化空共享表。使用位置：Frame 载入完成。
  实现方法：清除 DaisyTable 的示例行。写入时间：2026-12-05 17:10。}
 procedure TSharedFilesFrame.Loaded;
@@ -103,7 +97,8 @@ begin
   inherited;
   LocalList.Rows.Clear;
   RemoteList.Rows.Clear;
-  Peers.Rows.Clear;
+  GroupRows.Rows.Clear;
+  ShareScope.OnChange := ChangeScope;
 end;
 
 {作用：查找表格当前行。使用位置：共享配置和浏览操作。
@@ -201,7 +196,7 @@ begin
   if ATargetPeer <> '' then
     ARemoteId := ATargetPeer;
   FShares := AUpdate.Shares;
-  FKnown := AUpdate.Known;
+  FGroups.Load(GroupRows, AUpdate.Groups);
   LocalList.Rows.BeginUpdate;
   try
     LocalList.Rows.Clear;
@@ -209,7 +204,13 @@ begin
     begin
       ARow := LocalList.Rows.Add;
       ARow.Cells.Add(AItem.Name);
-      ARow.Cells.Add(ScopeNames[AItem.Scope]);
+      case AItem.Scope of
+        ssPublic: ARow.Cells.Add('公开');
+        ssFriends: ARow.Cells.Add('好友');
+        ssAccessGroups: ARow.Cells.Add('分组授权');
+      else
+        ARow.Cells.Add('待重新授权');
+      end;
       ARow.Active := AItem.Id = ALocalId;
     end;
   finally
@@ -326,20 +327,23 @@ begin
   NewShareAction.Enabled := not FLocalBusy;
   ChooseFolderAction.Enabled := not FLocalBusy;
   ShareScope.Enabled := not FLocalBusy;
-  Peers.Enabled := not FLocalBusy and (ShareScope.ItemIndex = Ord(ssSelectedFriends) - 1);
-  SelectFriendsAction.Enabled := not FLocalBusy;
-  if ShareScope.ItemIndex = Ord(ssSelectedFriends) - 1 then
-  begin
-    if Peers.Rows.Count = 0 then
-      AclLabel.Caption := '暂无好友，请先添加好友'
-    else
-      AclLabel.Caption := '勾选可访问的好友，然后保存共享';
-  end
-  else if ShareScope.ItemIndex = Ord(ssFriends) - 1 then
-    AclLabel.Caption := '所有通过身份验证的好友均可访问'
+  GroupRows.Visible := ShareScope.Value = grGroups;
+  GroupRows.Enabled := not FLocalBusy;
+  case ShareScope.Value of
+    grGroups:
+      if GroupRows.Rows.Count = 0 then
+        AclLabel.Caption := '请先在主控「联系人 → 好友分组」创建分组'
+      else
+        AclLabel.Caption := '勾选后保存共享，任一组均可访问';
+    grFriends: AclLabel.Caption := '所有好友账号的有效设备均可访问';
+    grPublic: AclLabel.Caption := '任何人均可查看和下载';
   else
-    AclLabel.Caption := '可通过「选择授权好友」指定访问人';
-  SaveShareAction.Enabled := not FLocalBusy and (ShareScope.ItemIndex >= 0);
+    if ActiveRow(LocalList) >= 0 then
+      AclLabel.Caption := '已暂停访问，请重新选择范围并保存'
+    else
+      AclLabel.Caption := '请选择共享范围';
+  end;
+  SaveShareAction.Enabled := not FLocalBusy and (ShareScope.Value <> grUnset);
   DeleteShareAction.Enabled := not FLocalBusy and (ActiveRow(LocalList) >= 0);
   RefreshAction.Enabled := not FLocalBusy;
   RemotePeer.Enabled := not FRemoteBusy;
@@ -383,12 +387,12 @@ begin
 end;
 
 {作用：读取编辑并保存共享。使用位置：保存动作。
- 实现方法：取所选共享 ID 和已勾选的 Peer GUID，发送给宿主。
+ 实现方法：读取范围和勾选的分组编号，发送给宿主。
  写入时间：2026-12-01 10:00。}
 procedure TSharedFilesFrame.SaveShare(ASender: TObject);
 var
   AShare: TLocalShare;
-  AIndex, APeerIndex: Integer;
+  AIndex: Integer;
 begin
   AShare := Default(TLocalShare);
   AIndex := ActiveRow(LocalList);
@@ -396,17 +400,21 @@ begin
     AShare.Id := FShares[AIndex].Id;
   AShare.Name := FolderName.Text;
   AShare.Folder := FolderPath.Text;
-  if ShareScope.ItemIndex < 0 then
+  case ShareScope.Value of
+    grPublic: AShare.Scope := ssPublic;
+    grFriends: AShare.Scope := ssFriends;
+    grGroups: AShare.Scope := ssAccessGroups;
+  else
     Exit;
-  AShare.Scope := TShareScope(ShareScope.ItemIndex + 1);
-  if AShare.Scope = ssSelectedFriends then
-    for APeerIndex := 0 to Peers.Rows.Count - 1 do
-      if Peers.Rows[APeerIndex].Checked then
-        AShare.Peers := AShare.Peers + [Peers.Rows[APeerIndex].Cells[ACL_PEER_ID_COLUMN]];
-  if (AShare.Scope = ssSelectedFriends) and (Length(AShare.Peers) = 0) then
+  end;
+  if AShare.Scope = ssAccessGroups then
   begin
-    LocalStatus.Caption := '请至少勾选一位授权好友，再保存共享。';
-    Exit;
+    AShare.GroupIds := FGroups.CheckedIds;
+    if Length(AShare.GroupIds) = 0 then
+    begin
+      LocalStatus.Caption := '请至少勾选一个好友分组，再保存共享。';
+      Exit;
+    end;
   end;
   Publish(shSave, AShare, Default(TShareQuery));
 end;
@@ -438,32 +446,19 @@ begin
   SelectShare;
 end;
 
-{作用：进入指定好友授权。使用位置：本机共享的选择授权好友按钮。
- 实现方法：切换共享范围并将焦点移至好友名单。写入时间：2026-12-12 00:00。}
-procedure TSharedFilesFrame.SelectFriends(ASender: TObject);
-begin
-  ShareScope.ItemIndex := Ord(ssSelectedFriends) - 1;
-  RefreshCommandState;
-  if (Peers.Rows.Count > 0) and Peers.CanFocus then
-    Peers.SetFocus;
-end;
-
 {作用：更新范围编辑状态。使用位置：选择共享范围。
- 实现方法：只有指定好友范围启用名单勾选。}
+ 实现方法：按范围显示分组名单和访问说明。}
 procedure TSharedFilesFrame.ChangeScope(ASender: TObject);
 begin
   RefreshCommandState;
 end;
 
 {作用：展示所选共享的配置。使用位置：共享列表选择。
- 实现方法：按范围设置下拉框，仅在当前好友中按 GUID 恢复勾选。}
+ 实现方法：按分组编号恢复勾选，旧目录不预选任何范围。}
 procedure TSharedFilesFrame.SelectShare;
 var
   AShare: TLocalShare;
-  APeer: TStoredPeer;
-  AId, APeerId: string;
   AIndex: Integer;
-  ARow: TDaisyTableRow;
 begin
   AShare := Default(TLocalShare);
   AIndex := ActiveRow(LocalList);
@@ -471,30 +466,13 @@ begin
     AShare := FShares[AIndex];
   FolderName.Text := AShare.Name;
   FolderPath.Text := AShare.Folder;
-  if AShare.Scope in [ssPublic, ssFriends, ssSelectedFriends] then
-    ShareScope.ItemIndex := Ord(AShare.Scope) - 1
+  FGroups.Select(AShare.GroupIds);
+  case AShare.Scope of
+    ssPublic: ShareScope.Value := grPublic;
+    ssFriends: ShareScope.Value := grFriends;
+    ssAccessGroups: ShareScope.Value := grGroups;
   else
-    ShareScope.ItemIndex := -1;
-  Peers.Rows.BeginUpdate;
-  try
-    Peers.Rows.Clear;
-    for APeer in FKnown do
-      if APeer.IsFriend then
-      begin
-        APeerId := GUIDToString(APeer.Id);
-        ARow := Peers.Rows.Add;
-        ARow.Cells.Add('');
-        ARow.Cells.Add(APeer.Name);
-        ARow.Cells.Add(APeerId);
-        for AId in AShare.Peers do
-          if SameText(AId, APeerId) then
-          begin
-            ARow.Checked := True;
-            Break;
-          end;
-      end;
-  finally
-    Peers.Rows.EndUpdate;
+    ShareScope.Value := grUnset;
   end;
   RefreshCommandState;
 end;

@@ -3,11 +3,11 @@
 interface
 
 uses
-  P2P.Comm.Intf, P2P.CommData, P2P.CommWorker, P2P.Connection.Intf, P2P.Blog.Intf;
+  P2P.Comm.Intf, P2P.CommData, P2P.CommWorker, P2P.Chat.Intf, P2P.Blog.Intf, Netel.Accounts;
 
 type
   TBlogPinKind = (blRefresh, blSaveCategory, blDeleteCategory, blOpen, blSaveArticle,
-    blDeleteArticle, blBlock, blContacts, blRemote, blPeerCheck);
+    blDeleteArticle, blBlock, blContacts, blRemote, blPeerCheck, blPickGroups);
 
   TBlogPinData = class(TCommData)
   public
@@ -17,6 +17,7 @@ type
     Category: TBlogCategory;
     Article: TBlogArticle;
     LocalView: TBlogLocalView;
+    Groups: TArray<TAccessGroup>;
     Contacts: TArray<TContact>;
     Query: TBlogQuery;
     Reply: TBlogReply;
@@ -117,6 +118,9 @@ begin
       begin
         try
           case AUpdate.Kind of
+            blPickGroups:
+              if Assigned(ACore.Accounts) then
+                AUpdate.Groups := ACore.Accounts.AccessGroups;
             blContacts:
               AUpdate.Contacts := ACore.Chat.Contacts;
             blRemote, blPeerCheck:
@@ -142,6 +146,8 @@ begin
               blBlock: AStore.SetBlocked(AUpdate.Id, AUpdate.Blocked);
             end;
             AUpdate.LocalView := AStore.ReadLocal;
+            if (AUpdate.Kind = blRefresh) and Assigned(ACore.Accounts) then
+              AUpdate.Groups := ACore.Accounts.AccessGroups;
           end;
         except
           on AError: Exception do
